@@ -50,6 +50,7 @@ console.log('');
 // ======================================================
 
 let qrImage = '';
+let botStatus = 'Iniciando conexión con WhatsApp...';
 const app = express();
 const PORT = process.env.PORT || 3000;
 
@@ -98,7 +99,7 @@ app.get('/', (req, res) => {
 <body style="margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; font-family:Arial, sans-serif; background:#f4f4f9; text-align:center;">
     <div>
         <h1>🤖 Bot Tienda Samantha Online 24/7 🚀</h1>
-        <p><b>Estado:</b> conectando con WhatsApp...</p>
+        <p><b>Estado:</b> ${botStatus}</p>
         <p>El QR aparecerá automáticamente.</p>
         <p>🔄 Recargando...</p>
     </div>
@@ -138,11 +139,14 @@ function loadDB() {
     }
     try {
         const data = JSON.parse(fs.readFileSync(DB_FILE, 'utf-8'));
+        if (!data.saldos || typeof data.saldos !== 'object') data.saldos = {};
+        if (!data.stock || typeof data.stock !== 'object') data.stock = {};
+        if (!data.precios || typeof data.precios !== 'object') data.precios = {};
         if (!data.pago) data.pago = "";
-        if (!data.ventas) data.ventas = [];
-        if (!data.grupos) data.grupos = {};
-        if (!data.textos) data.textos = {};
-        if (!data.recordatorios) data.recordatorios = [];
+        if (!Array.isArray(data.ventas)) data.ventas = [];
+        if (!data.grupos || typeof data.grupos !== 'object') data.grupos = {};
+        if (!data.textos || typeof data.textos !== 'object') data.textos = {};
+        if (!Array.isArray(data.recordatorios)) data.recordatorios = [];
         return data;
     } catch (error) {
         console.error('❌ ERROR LEYENDO db.json:', error);
@@ -234,6 +238,7 @@ async function startBot() {
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
+                botStatus = 'Escanea el código QR para vincular WhatsApp.';
                 try {
                     qrImage = await QRCode.toDataURL(qr);
                     console.log('✅ QR convertido a imagen correctamente.');
@@ -251,13 +256,15 @@ async function startBot() {
                 const statusCode = error?.output?.statusCode;
 
                 if (statusCode === DisconnectReason.loggedOut || statusCode === 403) {
-                    console.log('🚪 WhatsApp cerró la sesión o el número fue baneado.');
-                    try { if (fs.existsSync(AUTH_DIR)) fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } 
-                    catch (error) { console.error('❌ ERROR ELIMINANDO AUTH:', error); }
-                } else {
-                    console.log('⏳ Reconectando en 5 segundos...');
+                    console.log('🚪 WhatsApp reportó sesión cerrada (loggedOut/403).');
+                    console.log('🔒 Se conservó la carpeta de sesión; no se borró ningún archivo.');
+                    botStatus = 'WhatsApp cerró la sesión. Revisa los registros; si necesitas vincular de nuevo, haz una copia de seguridad antes de renovar la sesión.';
+                    botStarting = false;
+                    return;
                 }
 
+                botStatus = 'Conexión perdida. Intentando reconectar...';
+                console.log('⏳ Reconectando en 5 segundos...');
                 botStarting = false;
                 scheduleReconnect();
                 return;
@@ -265,6 +272,7 @@ async function startBot() {
 
             if (connection === 'open') {
                 console.log('✅ WHATSAPP CONECTADO CORRECTAMENTE');
+                botStatus = 'Conectado correctamente a WhatsApp.';
                 qrImage = '';
                 botStarting = false;
 
@@ -287,9 +295,6 @@ async function startBot() {
                             if (!targetGroup) continue;
 
                             if (rec.hora === hora && rec.ultimoEnvio !== fecha) {
-                                rec.ultimoEnvio = fecha;
-                                huboCambios = true;
-
                                 const imgRecPath = path.join(DATA_DIR, `rec_${rec.id}.jpg`);
                                 if (fs.existsSync(imgRecPath)) {
                                     await sock.sendMessage(targetGroup, {
@@ -301,6 +306,9 @@ async function startBot() {
                                         text: rec.mensaje
                                     });
                                 }
+                                // Marcar como enviado solo después de que WhatsApp acepte el envío.
+                                rec.ultimoEnvio = fecha;
+                                huboCambios = true;
                             }
                         }
 
@@ -611,7 +619,8 @@ async function startBot() {
                         return sock.sendMessage(from, { text: `❌ Debes escribir el mensaje del recordatorio.` }, { quoted: m });
                     }
 
-                    const nuevoId = Date.now().toString().slice(-4);
+                    let nuevoId = Date.now().toString();
+                    while (db.recordatorios.some(r => String(r.id) === nuevoId)) nuevoId = `${Date.now()}${Math.floor(Math.random() * 10)}`;
                     const grupoDestino = GRUPO_RECORDATORIO_ENV || from;
 
                     const buffer = await descargarImagen(m);
@@ -635,11 +644,38 @@ async function startBot() {
                     if (!db.recordatorios || db.recordatorios.length === 0) {
                         return sock.sendMessage(from, { text: `📭 No hay recordatorios configurados.` }, { quoted: m });
                     }
-                    let text = `⏰ *RECORDATORIOS ACTIVOS*\n\n`;
+                    let text = `⏰ *RECORDATORIOS CONFIGURADOS*\n\n`;
                     db.recordatorios.forEach(r => {
-                        text += `• ID: \`${r.id}\` | Hora: ${r.hora} | Msg: ${r.mensaje}\n`;
+                        text += `• ID: \`${r.id}\` | ${r.activo ? '🟢 Activo' : '⏸️ Pausado'} | ${r.hora} | ${r.mensaje}\n`;
                     });
                     return sock.sendMessage(from, { text }, { quoted: m });
+                }
+
+                if (command === 'editarrecordatorio' || command === 'modificarrecordatorio') {
+                    if (!(await isAdmin())) return;
+                    const idRec = args.shift();
+                    const nuevaHora = args.shift();
+                    const nuevoMensaje = args.join(' ').trim();
+                    const rec = db.recordatorios.find(r => String(r.id) === String(idRec));
+                    if (!rec) return sock.sendMessage(from, { text: `❌ No existe el recordatorio ID *${idRec || ''}*.` }, { quoted: m });
+                    if (!nuevaHora || !/^([01]\\d|2[0-3]):([0-5]\\d)$/.test(nuevaHora) || !nuevoMensaje) {
+                        return sock.sendMessage(from, { text: '❌ Uso: *.editarrecordatorio ID HH:MM Nuevo mensaje*\nEjemplo: *.editarrecordatorio 1234 18:30 Cerrar tienda*' }, { quoted: m });
+                    }
+                    rec.hora = nuevaHora;
+                    rec.mensaje = nuevoMensaje;
+                    rec.ultimoEnvio = '';
+                    saveDB(db);
+                    return sock.sendMessage(from, { text: `✅ Recordatorio *${idRec}* actualizado para las *${nuevaHora}*.` }, { quoted: m });
+                }
+
+                if (command === 'pausarrecordatorio' || command === 'activarrecordatorio') {
+                    if (!(await isAdmin())) return;
+                    const idRec = args[0];
+                    const rec = db.recordatorios.find(r => String(r.id) === String(idRec));
+                    if (!rec) return sock.sendMessage(from, { text: `❌ No existe el recordatorio ID *${idRec || ''}*.` }, { quoted: m });
+                    rec.activo = command === 'activarrecordatorio';
+                    saveDB(db);
+                    return sock.sendMessage(from, { text: rec.activo ? `▶️ Recordatorio *${idRec}* activado.` : `⏸️ Recordatorio *${idRec}* pausado.` }, { quoted: m });
                 }
 
                 if (command === 'delrecordatorio') {
@@ -649,6 +685,8 @@ async function startBot() {
                     if (index === -1) return sock.sendMessage(from, { text: `❌ No se encontró el ID *${idBorrar}*.` }, { quoted: m });
 
                     db.recordatorios.splice(index, 1);
+                    const imgRecPath = path.join(DATA_DIR, `rec_${idBorrar}.jpg`);
+                    if (fs.existsSync(imgRecPath)) fs.unlinkSync(imgRecPath);
                     saveDB(db);
                     return sock.sendMessage(from, { text: `✅ Recordatorio eliminado.` }, { quoted: m });
                 }
@@ -659,12 +697,30 @@ async function startBot() {
                     const textoCmd = args.join(' ');
                     if (!nombreCmd) return sock.sendMessage(from, { text: `❌ Uso: *.crearcmd <nombre> <texto>*` }, { quoted: m });
 
-                    if (textoCmd) db.textos[nombreCmd] = textoCmd;
                     const buffer = await descargarImagen(m);
+                    if (!textoCmd && !buffer) return sock.sendMessage(from, { text: '❌ Debes escribir un texto o responder a una imagen.' }, { quoted: m });
+                    db.textos[nombreCmd] = textoCmd || ' ';
                     if (buffer) fs.writeFileSync(path.join(DATA_DIR, `img_${nombreCmd}.jpg`), buffer);
 
                     saveDB(db);
                     return sock.sendMessage(from, { text: `✅ Comando *.${nombreCmd}* guardado.` }, { quoted: m });
+                }
+
+                if (command === 'editarcmd' || command === 'modificarcmd') {
+                    if (!(await isAdmin())) return;
+                    const nombreCmd = args.shift()?.toLowerCase();
+                    const textoCmd = args.join(' ').trim();
+                    if (!nombreCmd || !Object.prototype.hasOwnProperty.call(db.textos, nombreCmd)) {
+                        return sock.sendMessage(from, { text: '❌ Ese comando personalizado no existe. Usa *.listacmds*.' }, { quoted: m });
+                    }
+                    const buffer = await descargarImagen(m);
+                    if (!textoCmd && !buffer) {
+                        return sock.sendMessage(from, { text: `❌ Escribe el nuevo texto o responde a una imagen.\nEjemplo: *.editarcmd ${nombreCmd} Nuevo mensaje*` }, { quoted: m });
+                    }
+                    if (textoCmd) db.textos[nombreCmd] = textoCmd;
+                    if (buffer) fs.writeFileSync(path.join(DATA_DIR, `img_${nombreCmd}.jpg`), buffer);
+                    saveDB(db);
+                    return sock.sendMessage(from, { text: `✅ Comando *.${nombreCmd}* actualizado.` }, { quoted: m });
                 }
 
                 if (command === 'delcmd') {
@@ -755,8 +811,8 @@ async function startBot() {
                     text += `• *.setprecio <producto> <precio>* - Fija precio.\n`;
                     text += `• *.versaldo / .historial <@usuario>* - Consulta de clientes.\n`;
                     text += `• *.addsaldo / .removesaldo <@usuario> <$>* - Ajuste de saldo.\n`;
-                    text += `• *.crearcmd / .delcmd* - Comandos personalizados.\n`;
-                    text += `• *.setrecordatorio / .recordatorios* - Alertas automáticas.\n`;
+                    text += `• *.crearcmd / .editarcmd / .delcmd / .listacmds* - Comandos personalizados.\n`;
+                    text += `• *.setrecordatorio / .recordatorios / .editarrecordatorio / .delrecordatorio / .pausarrecordatorio / .activarrecordatorio* - Alertas automáticas.\n`;
                     text += `• *.welcome / .bye <on/off>* - Avisos grupales.\n`;
                     text += `• *.expulsar <@usuario>* - Banear del grupo.`;
                     await sock.sendMessage(from, { text }, { quoted: m });
