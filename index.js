@@ -219,14 +219,23 @@ async function startBot() {
         if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
 
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-        const { version } = await fetchLatestWaWebVersion();
+
+        // Obtener la revision ACTUAL de WhatsApp Web en vivo.
+        // Esta version evita anunciar una revision antigua que WhatsApp rechace con 405.
+        const waWebInfo = await fetchLatestWaWebVersion();
+        const version = waWebInfo?.version;
+        if (!Array.isArray(version) || version.length !== 3) {
+            throw new Error('No se pudo obtener una version valida de WhatsApp Web: ' + JSON.stringify(waWebInfo));
+        }
+        console.log('🌐 Version WhatsApp Web detectada:', version.join('.'));
 
         const sock = makeWASocket({
             version,
-            logger: pino({ level: 'warn' }), 
+            logger: pino({ level: 'warn' }),
             auth: state,
             printQRInTerminal: false,
-            browser: Browsers.ubuntu('Chrome'),
+            // En algunos despliegues, anunciar el cliente como macOS evita el rechazo 405.
+            browser: Browsers.macOS('Chrome'),
             connectTimeoutMs: 60000,
             keepAliveIntervalMs: 30000,
             markOnlineOnConnect: false
