@@ -223,7 +223,7 @@ async function startBot() {
 
         const sock = makeWASocket({
             version,
-            logger: pino({ level: 'silent' }), 
+            logger: pino({ level: 'warn' }), 
             auth: state,
             printQRInTerminal: false,
             browser: Browsers.ubuntu('Chrome'),
@@ -254,6 +254,12 @@ async function startBot() {
 
                 const error = lastDisconnect?.error;
                 const statusCode = error?.output?.statusCode;
+                console.error('❌ DETALLE DE DESCONEXIÓN WHATSAPP:', {
+                    statusCode,
+                    message: error?.message || String(error || 'Sin detalle'),
+                    data: error?.data,
+                    stack: error?.stack
+                });
 
                 if (statusCode === DisconnectReason.loggedOut || statusCode === 403) {
                     console.log('🚪 WhatsApp reportó sesión cerrada (loggedOut/403).');
