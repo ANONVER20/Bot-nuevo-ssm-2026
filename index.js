@@ -216,7 +216,7 @@ function saveDB(data) {
 
 let reconnectTimer = null;
 let botStarting = false;
-const reportesPendientes = new Map(); // clave: sender (siempre en chat privado)
+const reportesPendientes = new Map();
 const groupMetaCache = new Map();
 
 function scheduleReconnect(delay = 5000) {
@@ -559,7 +559,7 @@ async function startBot() {
                     if (reporteActual.paso === 'confirmar') {
                         if (['si', 'sí', 'confirmar', 'ok', 'va'].includes(limpio)) {
                             const adminDestino = resolverAdminDestino();
-                            const clienteNum = String(sender).split('@')[0];
+                            const clienteNum = String(sender).split('@')[0].replace(/\D/g, '');
                             const fechaMx = new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' });
 
                             const msgAdmin =
@@ -582,25 +582,53 @@ async function startBot() {
                                 return;
                             }
 
-                            try {
-                                let destinoFinal = adminDestino;
+                            const baseDigits = String(adminDestino).split('@')[0].replace(/\D/g, '');
+                            const candidatos = Array.from(new Set([
+                                adminDestino.endsWith('@s.whatsapp.net') ? adminDestino : `${baseDigits}@s.whatsapp.net`,
+                                baseDigits.startsWith('52') && !baseDigits.startsWith('521') ? `521${baseDigits.slice(2)}@s.whatsapp.net` : null,
+                                baseDigits.startsWith('521') ? `52${baseDigits.slice(3)}@s.whatsapp.net` : null
+                            ].filter(Boolean)));
+
+                            let enviado = false;
+                            let ultimoError = null;
+
+                            for (const jidCandidato of candidatos) {
+                                const targets = [jidCandidato];
                                 if (typeof sock.onWhatsApp === 'function') {
-                                    const numLimpio = adminDestino.split('@')[0];
-                                    const check = await sock.onWhatsApp(numLimpio);
-                                    if (Array.isArray(check) && check[0]?.exists && check[0]?.jid) {
-                                        destinoFinal = check[0].jid;
-                                    }
+                                    try {
+                                        const num = jidCandidato.split('@')[0];
+                                        const check = await sock.onWhatsApp(num);
+                                        const valido = Array.isArray(check)
+                                            ? check.find(c => c?.exists && c?.jid && !String(c.jid).endsWith('@lid'))
+                                            : null;
+                                        if (valido?.jid && !targets.includes(valido.jid)) {
+                                            targets.unshift(valido.jid);
+                                        }
+                                    } catch (_) {}
                                 }
 
-                                await sock.sendMessage(destinoFinal, { text: msgAdmin });
+                                for (const destinoFinal of targets) {
+                                    try {
+                                        await sock.sendMessage(destinoFinal, { text: msgAdmin });
+                                        enviado = true;
+                                        break;
+                                    } catch (errIntento) {
+                                        ultimoError = errIntento;
+                                        console.warn(`⚠️ Falló envío de reporte a ${destinoFinal}:`, errIntento?.message || errIntento);
+                                    }
+                                }
+                                if (enviado) break;
+                            }
+
+                            if (enviado) {
                                 reportesPendientes.delete(reporteKey);
                                 await sock.sendMessage(from, {
                                     text: '✅ Datos confirmados y enviados a soporte por privado. En breve te ayudan con tu reposición.'
                                 }, { quoted: m });
-                            } catch (errEnvio) {
-                                console.error('❌ Error enviando reporte al admin:', errEnvio);
+                            } else {
+                                console.error('❌ Error enviando reporte al admin:', ultimoError);
                                 await sock.sendMessage(from, {
-                                    text: `⚠️ No pude enviar el reporte al admin (${errEnvio?.message || 'error de envío'}). Intenta de nuevo.`
+                                    text: `⚠️ No pude enviar el reporte al admin (${ultimoError?.data || ultimoError?.message || 'bad-request'}). Intenta de nuevo.`
                                 }, { quoted: m });
                             }
                             return;
