@@ -216,7 +216,7 @@ function saveDB(data) {
 
 let reconnectTimer = null;
 let botStarting = false;
-const reportesPendientes = new Map();
+const reportesPendientes = new Map(); // clave: sender (siempre en chat privado)
 const groupMetaCache = new Map();
 
 function scheduleReconnect(delay = 5000) {
@@ -414,12 +414,17 @@ async function startBot() {
                 const sender = isGroup ? m.key.participant : from;
                 if (!sender) return;
 
-                const bodyRaw = m.message.conversation || m.message.extendedTextMessage?.text || m.message.imageMessage?.caption || '';
+                const bodyRaw =
+                    m.message.conversation ||
+                    m.message.extendedTextMessage?.text ||
+                    m.message.imageMessage?.caption ||
+                    m.message.videoMessage?.caption ||
+                    '';
                 const body = bodyRaw.trim();
                 if (!body) return;
 
                 const db = loadDB();
-                const sessionKey = `${from}:${sender}`;
+                const reporteKey = obtenerNumeroBase(sender) || sender;
 
                 async function getCachedGroupMetadata(jid) {
                     const cached = groupMetaCache.get(jid);
@@ -469,93 +474,145 @@ async function startBot() {
                 }
 
                 // --------------------------------------------------
-                // FLUJO CONVERSACIONAL DE .reporte
+                // FLUJO CONVERSACIONAL DE .reporte (SOLO EN PRIVADO)
                 // --------------------------------------------------
-                const reporteActual = reportesPendientes.get(sessionKey);
-                if (reporteActual && !body.startsWith('.')) {
+                const reporteActual = reportesPendientes.get(reporteKey);
+                if (reporteActual && !isGroup && !body.startsWith('.')) {
                     const texto = body.trim();
-                    if (/^cancelar$/i.test(texto)) {
-                        reportesPendientes.delete(sessionKey);
+                    const limpio = texto.toLowerCase().replace(/[.!¡?¿]/g, '').trim();
+
+                    if (limpio === 'cancelar') {
+                        reportesPendientes.delete(reporteKey);
                         await sock.sendMessage(from, { text: '❌ Reporte cancelado.' }, { quoted: m });
                         return;
                     }
 
-                    if (reporteActual.paso === 'datos') {
-                        const partes = texto.split(/[\n|,;]+/).map(s => s.trim()).filter(Boolean);
-                        let correo = '';
-                        let contrasena = '';
+                    if (reporteActual.paso === 'plataforma') {
+                        reporteActual.plataforma = texto;
+                        reporteActual.paso = 'fechaCompra';
+                        reportesPendientes.set(reporteKey, reporteActual);
+                        await sock.sendMessage(from, {
+                            text: '📅 *Paso 2 de 6:* ¿Cuál fue la *fecha de compra*?\n(Ejemplo: `15/12/2026`)'
+                        }, { quoted: m });
+                        return;
+                    }
 
-                        if (partes.length >= 2) {
-                            correo = partes[0];
-                            contrasena = partes.slice(1).join(' ');
-                        } else {
-                            const tokens = texto.split(/\s+/).filter(Boolean);
-                            if (tokens.length >= 2) {
-                                correo = tokens[0];
-                                contrasena = tokens.slice(1).join(' ');
-                            }
-                        }
+                    if (reporteActual.paso === 'fechaCompra') {
+                        reporteActual.fechaCompra = texto;
+                        reporteActual.paso = 'fechaFalla';
+                        reportesPendientes.set(reporteKey, reporteActual);
+                        await sock.sendMessage(from, {
+                            text: '⚠️ *Paso 3 de 6:* ¿Cuál fue la *fecha de falla*?\n(Ejemplo: `22/12/2026`)'
+                        }, { quoted: m });
+                        return;
+                    }
 
-                        if (!correo || !contrasena) {
-                            await sock.sendMessage(from, {
-                                text: '⚠️ Envía *correo* y *contraseña* de la cuenta que falla.\nEjemplo:\n`cliente@correo.com Contraseña123`\n\nO escribe *CANCELAR*.'
-                            }, { quoted: m });
-                            return;
-                        }
+                    if (reporteActual.paso === 'fechaFalla') {
+                        reporteActual.fechaFalla = texto;
+                        reporteActual.paso = 'correo';
+                        reportesPendientes.set(reporteKey, reporteActual);
+                        await sock.sendMessage(from, {
+                            text: '✉️ *Paso 4 de 6:* Escribe el *correo* de la cuenta que falla:'
+                        }, { quoted: m });
+                        return;
+                    }
 
-                        reporteActual.correo = correo;
-                        reporteActual.contrasena = contrasena;
+                    if (reporteActual.paso === 'correo') {
+                        reporteActual.correo = texto;
+                        reporteActual.paso = 'contrasena';
+                        reportesPendientes.set(reporteKey, reporteActual);
+                        await sock.sendMessage(from, {
+                            text: '🔑 *Paso 5 de 6:* Escribe la *contraseña* de la cuenta que falla:'
+                        }, { quoted: m });
+                        return;
+                    }
+
+                    if (reporteActual.paso === 'contrasena') {
+                        reporteActual.contrasena = texto;
+                        reporteActual.paso = 'falla';
+                        reportesPendientes.set(reporteKey, reporteActual);
+                        await sock.sendMessage(from, {
+                            text: '🛠️ *Paso 6 de 6:* Describe brevemente *qué falla tiene* la cuenta:'
+                        }, { quoted: m });
+                        return;
+                    }
+
+                    if (reporteActual.paso === 'falla') {
+                        reporteActual.falla = texto;
                         reporteActual.paso = 'confirmar';
-                        reportesPendientes.set(sessionKey, reporteActual);
+                        reportesPendientes.set(reporteKey, reporteActual);
 
                         await sock.sendMessage(from, {
                             text:
-                                `📋 *Confirma los datos de tu reporte:*\n` +
-                                `• Servicio/Nota: ${reporteActual.servicio || 'No especificado'}\n` +
-                                `• Correo: ${correo}\n` +
-                                `• Contraseña: ${contrasena}\n\n` +
-                                `Responde *SI* para enviar a soporte o *NO* / *CANCELAR*.`
+                                `📋 *Confirma los datos de tu reporte:*\n\n` +
+                                `• *Plataforma:* ${reporteActual.plataforma}\n` +
+                                `• *Fecha de compra:* ${reporteActual.fechaCompra}\n` +
+                                `• *Fecha de falla:* ${reporteActual.fechaFalla}\n` +
+                                `• *Correo:* ${reporteActual.correo}\n` +
+                                `• *Contraseña:* ${reporteActual.contrasena}\n` +
+                                `• *Falla:* ${reporteActual.falla}\n\n` +
+                                `Responde *SI* para enviar a soporte o *NO* / *CANCELAR* para anular.`
                         }, { quoted: m });
                         return;
                     }
 
                     if (reporteActual.paso === 'confirmar') {
-                        if (/^(si|sí|confirmar|ok|va)$/i.test(texto)) {
+                        if (['si', 'sí', 'confirmar', 'ok', 'va'].includes(limpio)) {
                             const adminDestino = resolverAdminDestino();
-                            const clienteNum = sender.split('@')[0];
+                            const clienteNum = String(sender).split('@')[0];
                             const fechaMx = new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' });
 
                             const msgAdmin =
                                 `🚨 *NUEVO REPORTE DE REPOSICIÓN*\n\n` +
-                                `👤 Cliente: wa.me/${clienteNum} (@${clienteNum})\n` +
-                                `📍 Origen: ${isGroup ? `Grupo (${from})` : 'Chat privado'}\n` +
-                                `📦 Servicio/Nota: ${reporteActual.servicio || 'No especificado'}\n` +
+                                `👤 Cliente: wa.me/${clienteNum}\n` +
+                                `📍 Origen: ${reporteActual.origenGrupo ? `Grupo (${reporteActual.origenGrupo})` : 'Chat privado'}\n` +
+                                `📺 Plataforma: ${reporteActual.plataforma}\n` +
+                                `📅 Fecha de compra: ${reporteActual.fechaCompra}\n` +
+                                `⚠️ Fecha de falla: ${reporteActual.fechaFalla}\n` +
                                 `✉️ Correo: ${reporteActual.correo}\n` +
                                 `🔑 Contraseña: ${reporteActual.contrasena}\n` +
-                                `🕒 Fecha: ${fechaMx}`;
+                                `🛠️ Falla: ${reporteActual.falla}\n` +
+                                `🕒 Enviado: ${fechaMx}`;
 
-                            if (adminDestino) {
-                                await sock.sendMessage(adminDestino, { text: msgAdmin, mentions: [sender] });
-                                reportesPendientes.delete(sessionKey);
+                            if (!adminDestino) {
+                                reportesPendientes.delete(reporteKey);
+                                await sock.sendMessage(from, {
+                                    text: '⚠️ Falta configurar el WhatsApp privado del administrador (usa *.setadmin 522872998892* en privado).'
+                                }, { quoted: m });
+                                return;
+                            }
+
+                            try {
+                                let destinoFinal = adminDestino;
+                                if (typeof sock.onWhatsApp === 'function') {
+                                    const numLimpio = adminDestino.split('@')[0];
+                                    const check = await sock.onWhatsApp(numLimpio);
+                                    if (Array.isArray(check) && check[0]?.exists && check[0]?.jid) {
+                                        destinoFinal = check[0].jid;
+                                    }
+                                }
+
+                                await sock.sendMessage(destinoFinal, { text: msgAdmin });
+                                reportesPendientes.delete(reporteKey);
                                 await sock.sendMessage(from, {
                                     text: '✅ Datos confirmados y enviados a soporte por privado. En breve te ayudan con tu reposición.'
                                 }, { quoted: m });
-                            } else {
-                                reportesPendientes.delete(sessionKey);
+                            } catch (errEnvio) {
+                                console.error('❌ Error enviando reporte al admin:', errEnvio);
                                 await sock.sendMessage(from, {
-                                    text: '⚠️ Falta configurar el admin privado (usa *.setadmin <numero>* en privado).'
+                                    text: `⚠️ No pude enviar el reporte al admin (${errEnvio?.message || 'error de envío'}). Intenta de nuevo.`
                                 }, { quoted: m });
                             }
                             return;
                         }
 
-                        if (/^(no|cancelar)$/i.test(texto)) {
-                            reportesPendientes.delete(sessionKey);
+                        if (['no', 'cancelar'].includes(limpio)) {
+                            reportesPendientes.delete(reporteKey);
                             await sock.sendMessage(from, { text: '❌ Reporte cancelado.' }, { quoted: m });
                             return;
                         }
 
-                        await sock.sendMessage(from, { text: 'Responde *SI* para confirmar o *CANCELAR*.' }, { quoted: m });
+                        await sock.sendMessage(from, { text: 'Responde *SI* para confirmar el envío o *CANCELAR*.' }, { quoted: m });
                         return;
                     }
                 }
@@ -669,18 +726,57 @@ async function startBot() {
                 }
 
                 // --------------------------------------------------
-                // .reporte
+                // .reporte (AVISA EN GRUPO Y SIGUE EN PRIVADO)
                 // --------------------------------------------------
                 if (command === 'reporte') {
-                    const servicio = args.join(' ').trim();
-                    reportesPendientes.set(sessionKey, { paso: 'datos', servicio, creadoEn: Date.now() });
-                    await sock.sendMessage(from, {
-                        text:
-                            `🛠️ *REPORTE DE CUENTA / REPOSICIÓN*\n\n` +
-                            `Envíame el *correo* y la *contraseña* de la cuenta que falla.\n` +
-                            `Ejemplo:\n\`cuenta@correo.com Clave123\`\n\n` +
-                            `(Escribe *CANCELAR* si deseas abortar.)`
-                    }, { quoted: m });
+                    const plataformaInicial = args.join(' ').trim();
+                    const primerPaso = plataformaInicial ? 'fechaCompra' : 'plataforma';
+
+                    reportesPendientes.set(reporteKey, {
+                        paso: primerPaso,
+                        origenGrupo: isGroup ? from : null,
+                        plataforma: plataformaInicial || '',
+                        fechaCompra: '',
+                        fechaFalla: '',
+                        correo: '',
+                        contrasena: '',
+                        falla: '',
+                        creadoEn: Date.now()
+                    });
+
+                    const msgPrivado =
+                        `🛠️ *REPORTE DE CUENTA / REPOSICIÓN*\n\n` +
+                        (plataformaInicial
+                            ? `📺 Plataforma: *${plataformaInicial}*\n\n📅 *Paso 2 de 6:* ¿Cuál fue la *fecha de compra*?\n(Ejemplo: \`15/12/2026\`)`
+                            : `📺 *Paso 1 de 6:* ¿Cuál es el *nombre de la plataforma* que falla?\n(Ejemplo: \`Netflix\`, \`Disney+\`, \`Max\`, etc.)`) +
+                        `\n\n(Escribe *CANCELAR* en cualquier momento para salir.)`;
+
+                    if (isGroup) {
+                        await sock.sendMessage(from, {
+                            text: '📩 Te estamos ayudando, revisa el chat privado que te he enviado para completar tu reporte y proteger tus datos.'
+                        }, { quoted: m });
+                    }
+
+                    try {
+                        await sock.sendMessage(sender, { text: msgPrivado });
+                    } catch (errPriv) {
+                        console.error('❌ Error enviando chat privado de reporte:', errPriv);
+                        reportesPendientes.delete(reporteKey);
+                        if (isGroup) {
+                            await sock.sendMessage(from, {
+                                text: '⚠️ No pude enviarte mensaje privado. Escríbeme primero en privado con *.reporte* para proteger tus datos.'
+                            }, { quoted: m });
+                        }
+                    }
+                    return;
+                }
+
+                if (command === 'cancelar') {
+                    if (reportesPendientes.delete(reporteKey)) {
+                        await sock.sendMessage(from, { text: '❌ Reporte cancelado.' }, { quoted: m });
+                    } else {
+                        await sock.sendMessage(from, { text: 'No tienes ningún reporte activo.' }, { quoted: m });
+                    }
                     return;
                 }
 
@@ -691,7 +787,7 @@ async function startBot() {
                     if (!esOwnerPrivado()) return;
                     const numero = (args[0] || sender.split('@')[0]).replace(/\D/g, '');
                     if (numero.length < 10) {
-                        return sock.sendMessage(from, { text: '❌ Número inválido. Ejemplo: *.setadmin 5212941234567*' }, { quoted: m });
+                        return sock.sendMessage(from, { text: '❌ Número inválido. Ejemplo: *.setadmin 522872998892*' }, { quoted: m });
                     }
                     db.adminJid = `${numero}@s.whatsapp.net`;
                     saveDB(db);
@@ -810,7 +906,7 @@ async function startBot() {
                 // --------------------------------------------------
                 if (command === 'ayuda' || command === 'comandos') {
                     let text = `🤖 *LISTA DE COMANDOS - TIENDA SAMANTHA*\n\n`;
-                    text += `👤 *Públicos:*\n• .musica <canción>\n• .video <canción>\n• .reporte [servicio]\n• .menu / .tienda\n• .stock / .saldo / .pago / .soporte\n• .comprar <producto>\n• .cmds\n\n`;
+                    text += `👤 *Públicos:*\n• .musica <canción>\n• .video <canción>\n• .reporte [plataforma]\n• .menu / .tienda\n• .stock / .saldo / .pago / .soporte\n• .comprar <producto>\n• .cmds\n\n`;
                     text += `👑 *Admins:*\n• .crearcmd / .editcmd / .delcmd\n• .setadmin <numero>\n• .versaldo / .historial / .addsaldo / .removesaldo\n• .setprecio / .addstock / .delstock / .setpago\n• .ventas / .abrir / .cerrar / .todo / .promocion\n• .welcome / .bye / .setwelcome / .setbye / .expulsar`;
                     await sock.sendMessage(from, { text }, { quoted: m });
                 } else if (command === 'soporte') {
