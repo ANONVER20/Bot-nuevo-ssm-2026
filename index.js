@@ -20,6 +20,11 @@ const fs = require('fs');
 const path = require('path');
 const pino = require('pino');
 const QRCode = require('qrcode');
+const ytSearch = require('yt-search');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+
+const execFileAsync = promisify(execFile);
 
 // ======================================================
 // CONFIGURACIÓN (CON RESPALDO SI FALLA EL VOLUMEN)
@@ -49,6 +54,16 @@ function resolveDataDir() {
 const DATA_DIR = resolveDataDir();
 const AUTH_DIR = path.join(DATA_DIR, 'sesion_tienda_v3');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
+const TMP_MEDIA_DIR = path.join(DATA_DIR, 'tmp_media');
+
+function normalizarNumeroAdmin(raw) {
+    if (!raw) return '';
+    const digits = String(raw).replace(/\D/g, '');
+    if (!digits) return '';
+    return `${digits}@s.whatsapp.net`;
+}
+
+const ADMIN_JID = normalizarNumeroAdmin(process.env.ADMIN_JID || process.env.ADMIN_NUMBER || '');
 
 console.log('');
 console.log('========================================');
@@ -57,6 +72,7 @@ console.log('========================================');
 console.log('📁 DATA_DIR:', DATA_DIR);
 console.log('🔐 AUTH_DIR:', AUTH_DIR);
 console.log('🗄️ DB_FILE:', DB_FILE);
+console.log('👑 ADMIN_JID:', ADMIN_JID || '(no configurado - usa .setadmin en privado)');
 console.log('========================================');
 console.log('');
 
@@ -135,6 +151,7 @@ app.get('/health', (req, res) => {
         qr: !!qrImage,
         lastError,
         dataDir: DATA_DIR,
+        adminConfigured: Boolean(ADMIN_JID),
         time: new Date().toISOString()
     });
 });
@@ -144,31 +161,54 @@ app.listen(PORT, '0.0.0.0', () => {
 });
 
 // ======================================================
-// BASE DE DATOS
+// BASE DE DATOS (ESCRITURA ATÓMICA)
 // ======================================================
 
+function defaultDB() {
+    return {
+        saldos: {},
+        stock: {},
+        precios: {},
+        pago: '',
+        ventas: [],
+        grupos: {},
+        textos: {},
+        comandosCustom: {},
+        adminJid: ADMIN_JID
+    };
+}
+
 function loadDB() {
+    const base = defaultDB();
     if (!fs.existsSync(DB_FILE)) {
-        const initialData = { saldos: {}, stock: {}, precios: {}, pago: '', ventas: [], grupos: {}, textos: {} };
-        fs.writeFileSync(DB_FILE, JSON.stringify(initialData, null, 2));
-        return initialData;
+        saveDB(base);
+        return base;
     }
     try {
         const data = JSON.parse(fs.readFileSync(DB_FILE, 'utf-8'));
-        if (!data.pago) data.pago = '';
-        if (!data.ventas) data.ventas = [];
-        if (!data.grupos) data.grupos = {};
-        if (!data.textos) data.textos = {};
-        return data;
+        return {
+            ...base,
+            ...data,
+            saldos: data.saldos || {},
+            stock: data.stock || {},
+            precios: data.precios || {},
+            ventas: Array.isArray(data.ventas) ? data.ventas : [],
+            grupos: data.grupos || {},
+            textos: data.textos || {},
+            comandosCustom: data.comandosCustom || {},
+            adminJid: data.adminJid || ADMIN_JID || ''
+        };
     } catch (error) {
         console.error('❌ ERROR LEYENDO db.json:', error);
-        return { saldos: {}, stock: {}, precios: {}, pago: '', ventas: [], grupos: {}, textos: {} };
+        return base;
     }
 }
 
 function saveDB(data) {
     try {
-        fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
+        const tmpFile = `${DB_FILE}.tmp`;
+        fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2));
+        fs.renameSync(tmpFile, DB_FILE);
     } catch (error) {
         console.error('❌ ERROR GUARDANDO db.json:', error);
     }
@@ -176,6 +216,8 @@ function saveDB(data) {
 
 let reconnectTimer = null;
 let botStarting = false;
+const reportesPendientes = new Map();
+const groupMetaCache = new Map();
 
 function scheduleReconnect(delay = 5000) {
     if (reconnectTimer) return;
@@ -187,9 +229,33 @@ function scheduleReconnect(delay = 5000) {
 
 function obtenerNumeroBase(jid) {
     if (!jid) return '';
-    const num = jid.split('@')[0].split(':')[0];
+    const num = String(jid).split('@')[0].split(':')[0];
     return num.length >= 10 ? num.slice(-10) : num;
 }
+
+function sanitizarNombreComando(raw) {
+    if (!raw) return '';
+    return String(raw)
+        .toLowerCase()
+        .trim()
+        .replace(/^\.+/, '')
+        .replace(/[^a-z0-9_-]/g, '');
+}
+
+function limpiarArchivoSeguro(filePath) {
+    try {
+        if (filePath && fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
+    } catch (_) {}
+}
+
+const COMANDOS_RESERVADOS = new Set([
+    'ayuda', 'comandos', 'soporte', 'versaldo', 'verbalance', 'historial', 'compras',
+    'expulsar', 'kick', 'promocion', 'oferta', 'todo', 'todos', 'welcome', 'bye',
+    'setwelcome', 'setbye', 'menu', 'tienda', 'saldo', 'stock', 'pago', 'setpago',
+    'ventas', 'abrir', 'cerrar', 'comprar', 'addsaldo', 'removesaldo', 'addstock',
+    'delstock', 'setprecio', 'crearcmd', 'setcmd', 'editcmd', 'delcmd', 'borrarcomando',
+    'cmds', 'listacmd', 'reporte', 'cancelar', 'setadmin', 'musica', 'video'
+]);
 
 async function getWaVersionWithTimeout(ms = 8000) {
     const fallback = [2, 3000, 1015901307];
@@ -220,6 +286,7 @@ async function startBot() {
         console.log('========================================');
 
         fs.mkdirSync(AUTH_DIR, { recursive: true });
+        fs.mkdirSync(TMP_MEDIA_DIR, { recursive: true });
 
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
         const { version, isLatest } = await getWaVersionWithTimeout();
@@ -310,7 +377,7 @@ async function startBot() {
                         const text = (config.welcomeMsg || '¡Bienvenido(a) al grupo @usuario!').replace(/@usuario/gi, `@${participant.split('@')[0]}`);
                         const imgPath = path.join(DATA_DIR, `welcome_${id.split('@')[0]}.jpg`);
                         if (fs.existsSync(imgPath)) {
-                            await sock.sendMessage(id, { image: { url: imgPath }, caption: text, mentions: [participant] });
+                            await sock.sendMessage(id, { image: fs.readFileSync(imgPath), caption: text, mentions: [participant] });
                         } else {
                             await sock.sendMessage(id, { text, mentions: [participant] });
                         }
@@ -320,7 +387,7 @@ async function startBot() {
                         const text = (config.byeMsg || '¡Adiós @usuario, te extrañaremos!').replace(/@usuario/gi, `@${participant.split('@')[0]}`);
                         const imgPath = path.join(DATA_DIR, `bye_${id.split('@')[0]}.jpg`);
                         if (fs.existsSync(imgPath)) {
-                            await sock.sendMessage(id, { image: { url: imgPath }, caption: text, mentions: [participant] });
+                            await sock.sendMessage(id, { image: fs.readFileSync(imgPath), caption: text, mentions: [participant] });
                         } else {
                             await sock.sendMessage(id, { text, mentions: [participant] });
                         }
@@ -332,7 +399,7 @@ async function startBot() {
         });
 
         // ==================================================
-        // LECTURA DE MENSAJES (sin cambios en comandos)
+        // LECTURA DE MENSAJES
         // ==================================================
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             try {
@@ -345,34 +412,39 @@ async function startBot() {
 
                 const isGroup = from.endsWith('@g.us');
                 const sender = isGroup ? m.key.participant : from;
-                const body = m.message.conversation || m.message.extendedTextMessage?.text || m.message.imageMessage?.caption || '';
-                if (!body.startsWith('.')) return;
+                if (!sender) return;
 
-                const args = body.slice(1).trim().split(/ +/);
-                const command = args.shift().toLowerCase();
+                const bodyRaw = m.message.conversation || m.message.extendedTextMessage?.text || m.message.imageMessage?.caption || '';
+                const body = bodyRaw.trim();
+                if (!body) return;
+
                 const db = loadDB();
+                const sessionKey = `${from}:${sender}`;
 
-                if (isGroup) {
-                    try {
-                        const metadata = await sock.groupMetadata(from);
-                        const myJid = sock.user?.id || sock.authState?.creds?.me?.id;
-                        if (myJid && metadata?.participants) {
-                            const botBase = obtenerNumeroBase(myJid);
-                            const botParticipant = metadata.participants.find(p => obtenerNumeroBase(p.id) === botBase);
-                            if (botParticipant && botParticipant.admin !== 'admin' && botParticipant.admin !== 'superadmin') {
-                                return;
-                            }
-                        }
-                    } catch (_) {}
+                async function getCachedGroupMetadata(jid) {
+                    const cached = groupMetaCache.get(jid);
+                    if (cached && Date.now() - cached.ts < 15000) return cached.data;
+                    const meta = await sock.groupMetadata(jid);
+                    groupMetaCache.set(jid, { ts: Date.now(), data: meta });
+                    return meta;
+                }
+
+                function esOwnerPrivado() {
+                    if (isGroup) return false;
+                    const adminTarget = db.adminJid || ADMIN_JID;
+                    if (!adminTarget) return true;
+                    return obtenerNumeroBase(sender) === obtenerNumeroBase(adminTarget);
                 }
 
                 async function isAdmin() {
-                    if (!isGroup) return false;
+                    if (!isGroup) return esOwnerPrivado();
                     try {
-                        const metadata = await sock.groupMetadata(from);
+                        const metadata = await getCachedGroupMetadata(from);
                         const senderBase = obtenerNumeroBase(sender);
                         const participant = metadata.participants.find(p => obtenerNumeroBase(p.id) === senderBase);
-                        return Boolean(participant && (participant.admin === 'admin' || participant.admin === 'superadmin'));
+                        const isGroupAdmin = Boolean(participant && (participant.admin === 'admin' || participant.admin === 'superadmin'));
+                        const isBotOwner = Boolean(db.adminJid && obtenerNumeroBase(sender) === obtenerNumeroBase(db.adminJid));
+                        return isGroupAdmin || isBotOwner;
                     } catch (_) {
                         return false;
                     }
@@ -390,14 +462,317 @@ async function startBot() {
                     return buffer;
                 }
 
+                function resolverAdminDestino() {
+                    const target = db.adminJid || ADMIN_JID;
+                    if (!target) return null;
+                    return target.includes('@') ? target : `${target}@s.whatsapp.net`;
+                }
+
+                // --------------------------------------------------
+                // FLUJO CONVERSACIONAL DE .reporte
+                // --------------------------------------------------
+                const reporteActual = reportesPendientes.get(sessionKey);
+                if (reporteActual && !body.startsWith('.')) {
+                    const texto = body.trim();
+                    if (/^cancelar$/i.test(texto)) {
+                        reportesPendientes.delete(sessionKey);
+                        await sock.sendMessage(from, { text: '❌ Reporte cancelado.' }, { quoted: m });
+                        return;
+                    }
+
+                    if (reporteActual.paso === 'datos') {
+                        const partes = texto.split(/[\n|,;]+/).map(s => s.trim()).filter(Boolean);
+                        let correo = '';
+                        let contrasena = '';
+
+                        if (partes.length >= 2) {
+                            correo = partes[0];
+                            contrasena = partes.slice(1).join(' ');
+                        } else {
+                            const tokens = texto.split(/\s+/).filter(Boolean);
+                            if (tokens.length >= 2) {
+                                correo = tokens[0];
+                                contrasena = tokens.slice(1).join(' ');
+                            }
+                        }
+
+                        if (!correo || !contrasena) {
+                            await sock.sendMessage(from, {
+                                text: '⚠️ Envía *correo* y *contraseña* de la cuenta que falla.\nEjemplo:\n`cliente@correo.com Contraseña123`\n\nO escribe *CANCELAR*.'
+                            }, { quoted: m });
+                            return;
+                        }
+
+                        reporteActual.correo = correo;
+                        reporteActual.contrasena = contrasena;
+                        reporteActual.paso = 'confirmar';
+                        reportesPendientes.set(sessionKey, reporteActual);
+
+                        await sock.sendMessage(from, {
+                            text:
+                                `📋 *Confirma los datos de tu reporte:*\n` +
+                                `• Servicio/Nota: ${reporteActual.servicio || 'No especificado'}\n` +
+                                `• Correo: ${correo}\n` +
+                                `• Contraseña: ${contrasena}\n\n` +
+                                `Responde *SI* para enviar a soporte o *NO* / *CANCELAR*.`
+                        }, { quoted: m });
+                        return;
+                    }
+
+                    if (reporteActual.paso === 'confirmar') {
+                        if (/^(si|sí|confirmar|ok|va)$/i.test(texto)) {
+                            const adminDestino = resolverAdminDestino();
+                            const clienteNum = sender.split('@')[0];
+                            const fechaMx = new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' });
+
+                            const msgAdmin =
+                                `🚨 *NUEVO REPORTE DE REPOSICIÓN*\n\n` +
+                                `👤 Cliente: wa.me/${clienteNum} (@${clienteNum})\n` +
+                                `📍 Origen: ${isGroup ? `Grupo (${from})` : 'Chat privado'}\n` +
+                                `📦 Servicio/Nota: ${reporteActual.servicio || 'No especificado'}\n` +
+                                `✉️ Correo: ${reporteActual.correo}\n` +
+                                `🔑 Contraseña: ${reporteActual.contrasena}\n` +
+                                `🕒 Fecha: ${fechaMx}`;
+
+                            if (adminDestino) {
+                                await sock.sendMessage(adminDestino, { text: msgAdmin, mentions: [sender] });
+                                reportesPendientes.delete(sessionKey);
+                                await sock.sendMessage(from, {
+                                    text: '✅ Datos confirmados y enviados a soporte por privado. En breve te ayudan con tu reposición.'
+                                }, { quoted: m });
+                            } else {
+                                reportesPendientes.delete(sessionKey);
+                                await sock.sendMessage(from, {
+                                    text: '⚠️ Falta configurar el admin privado (usa *.setadmin <numero>* en privado).'
+                                }, { quoted: m });
+                            }
+                            return;
+                        }
+
+                        if (/^(no|cancelar)$/i.test(texto)) {
+                            reportesPendientes.delete(sessionKey);
+                            await sock.sendMessage(from, { text: '❌ Reporte cancelado.' }, { quoted: m });
+                            return;
+                        }
+
+                        await sock.sendMessage(from, { text: 'Responde *SI* para confirmar o *CANCELAR*.' }, { quoted: m });
+                        return;
+                    }
+                }
+
+                if (!body.startsWith('.')) return;
+
+                const args = body.slice(1).trim().split(/\s+/);
+                const command = (args.shift() || '').toLowerCase();
+                if (!command) return;
+
+                if (isGroup) {
+                    try {
+                        const metadata = await getCachedGroupMetadata(from);
+                        const myJid = sock.user?.id || sock.authState?.creds?.me?.id;
+                        if (myJid && metadata?.participants) {
+                            const botBase = obtenerNumeroBase(myJid);
+                            const botParticipant = metadata.participants.find(p => obtenerNumeroBase(p.id) === botBase);
+                            if (botParticipant && botParticipant.admin !== 'admin' && botParticipant.admin !== 'superadmin') {
+                                return;
+                            }
+                        }
+                    } catch (_) {}
+                }
+
+                // --------------------------------------------------
+                // .musica / .video (SIN API DE PAGO)
+                // --------------------------------------------------
+                if (command === 'musica' || command === 'video') {
+                    const query = args.join(' ').trim();
+                    if (!query) {
+                        return sock.sendMessage(from, {
+                            text: `🎵 Uso: *.${command} Michael Jackson - Billie Jean*`
+                        }, { quoted: m });
+                    }
+
+                    await sock.sendMessage(from, { text: `🔎 Buscando *${query}*...` }, { quoted: m });
+
+                    const search = await ytSearch(query);
+                    const video = search?.videos?.[0];
+                    if (!video) {
+                        return sock.sendMessage(from, { text: '❌ No encontré resultados en YouTube.' }, { quoted: m });
+                    }
+
+                    if (video.seconds > 900) {
+                        return sock.sendMessage(from, { text: '⚠️ El video supera los 15 minutos; elige uno más corto.' }, { quoted: m });
+                    }
+
+                    const safeId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+                    const baseOut = path.join(TMP_MEDIA_DIR, safeId);
+                    const safeTitle = (video.title || 'audio').replace(/[\\/:*?"<>|]/g, '').slice(0, 60);
+
+                    try {
+                        if (command === 'musica') {
+                            const mp3Path = `${baseOut}.mp3`;
+                            await execFileAsync('yt-dlp', [
+                                '--no-playlist',
+                                '-x',
+                                '--audio-format', 'mp3',
+                                '--audio-quality', '128K',
+                                '-o', `${baseOut}.%(ext)s`,
+                                video.url
+                            ], { timeout: 150000 });
+
+                            if (!fs.existsSync(mp3Path)) {
+                                throw new Error('No se generó el MP3');
+                            }
+
+                            const sizeMb = fs.statSync(mp3Path).size / (1024 * 1024);
+                            if (sizeMb > 24) {
+                                limpiarArchivoSeguro(mp3Path);
+                                return sock.sendMessage(from, { text: '⚠️ El audio pesa más de 24 MB y WhatsApp lo rechaza.' }, { quoted: m });
+                            }
+
+                            await sock.sendMessage(from, {
+                                audio: fs.readFileSync(mp3Path),
+                                mimetype: 'audio/mpeg',
+                                ptt: false,
+                                fileName: `${safeTitle}.mp3`
+                            }, { quoted: m });
+                            limpiarArchivoSeguro(mp3Path);
+                        } else {
+                            const mp4Path = `${baseOut}.mp4`;
+                            await execFileAsync('yt-dlp', [
+                                '--no-playlist',
+                                '-f', 'best[ext=mp4][filesize<25M]/best[ext=mp4]/best',
+                                '--merge-output-format', 'mp4',
+                                '-o', mp4Path,
+                                video.url
+                            ], { timeout: 180000 });
+
+                            if (!fs.existsSync(mp4Path)) {
+                                throw new Error('No se generó el MP4');
+                            }
+
+                            await sock.sendMessage(from, {
+                                video: fs.readFileSync(mp4Path),
+                                mimetype: 'video/mp4',
+                                caption: `🎬 *${video.title}*`
+                            }, { quoted: m });
+                            limpiarArchivoSeguro(mp4Path);
+                        }
+                    } catch (err) {
+                        limpiarArchivoSeguro(`${baseOut}.mp3`);
+                        limpiarArchivoSeguro(`${baseOut}.mp4`);
+                        console.error('❌ Error descargando media:', err.message);
+                        await sock.sendMessage(from, {
+                            text: '⚠️ No se pudo descargar en este servidor (YouTube bloqueó la IP de Railway o falta yt-dlp/ffmpeg).'
+                        }, { quoted: m });
+                    }
+                    return;
+                }
+
+                // --------------------------------------------------
+                // .reporte
+                // --------------------------------------------------
+                if (command === 'reporte') {
+                    const servicio = args.join(' ').trim();
+                    reportesPendientes.set(sessionKey, { paso: 'datos', servicio, creadoEn: Date.now() });
+                    await sock.sendMessage(from, {
+                        text:
+                            `🛠️ *REPORTE DE CUENTA / REPOSICIÓN*\n\n` +
+                            `Envíame el *correo* y la *contraseña* de la cuenta que falla.\n` +
+                            `Ejemplo:\n\`cuenta@correo.com Clave123\`\n\n` +
+                            `(Escribe *CANCELAR* si deseas abortar.)`
+                    }, { quoted: m });
+                    return;
+                }
+
+                if (command === 'setadmin') {
+                    if (isGroup) {
+                        return sock.sendMessage(from, { text: '⚠️ Usa *.setadmin <numero>* en chat privado.' }, { quoted: m });
+                    }
+                    if (!esOwnerPrivado()) return;
+                    const numero = (args[0] || sender.split('@')[0]).replace(/\D/g, '');
+                    if (numero.length < 10) {
+                        return sock.sendMessage(from, { text: '❌ Número inválido. Ejemplo: *.setadmin 5212941234567*' }, { quoted: m });
+                    }
+                    db.adminJid = `${numero}@s.whatsapp.net`;
+                    saveDB(db);
+                    await sock.sendMessage(from, { text: `✅ Admin privado configurado: ${db.adminJid}` }, { quoted: m });
+                    return;
+                }
+
+                // --------------------------------------------------
+                // COMANDOS DINÁMICOS
+                // --------------------------------------------------
+                if (command === 'crearcmd' || command === 'setcmd' || command === 'editcmd') {
+                    if (!(await isAdmin())) return;
+                    const nombre = sanitizarNombreComando(args[0]);
+                    if (!nombre) {
+                        return sock.sendMessage(from, {
+                            text: '❌ Nombre inválido (no uses `*`). Ejemplo: *.crearcmd netflix Cuenta demo...*'
+                        }, { quoted: m });
+                    }
+                    if (COMANDOS_RESERVADOS.has(nombre)) {
+                        return sock.sendMessage(from, { text: `❌ El comando *${nombre}* es reservado.` }, { quoted: m });
+                    }
+
+                    const textoNuevo = args.slice(1).join(' ').trim();
+                    const buffer = await descargarImagen(m);
+                    const imgPath = path.join(DATA_DIR, `custom_${nombre}.jpg`);
+                    const existente = db.comandosCustom[nombre];
+
+                    if (command === 'editcmd' && !existente) {
+                        return sock.sendMessage(from, { text: `❌ El comando *.${nombre}* no existe.` }, { quoted: m });
+                    }
+                    if (!textoNuevo && !buffer && !existente) {
+                        return sock.sendMessage(from, { text: `❌ Envía texto o foto para *.${nombre}*.` }, { quoted: m });
+                    }
+                    if (buffer) fs.writeFileSync(imgPath, buffer);
+
+                    db.comandosCustom[nombre] = {
+                        texto: textoNuevo || (existente ? existente.texto : ''),
+                        hasImage: buffer ? true : Boolean(existente && existente.hasImage && fs.existsSync(imgPath)),
+                        updatedAt: new Date().toISOString()
+                    };
+                    saveDB(db);
+                    await sock.sendMessage(from, {
+                        text: `✅ Comando *.${nombre}* ${existente ? 'actualizado' : 'creado'}.`
+                    }, { quoted: m });
+                    return;
+                }
+
+                if (command === 'delcmd' || command === 'borrarcomando') {
+                    if (!(await isAdmin())) return;
+                    const nombre = sanitizarNombreComando(args[0]);
+                    if (!nombre || !db.comandosCustom[nombre]) {
+                        return sock.sendMessage(from, { text: '❌ Ese comando personalizado no existe.' }, { quoted: m });
+                    }
+                    limpiarArchivoSeguro(path.join(DATA_DIR, `custom_${nombre}.jpg`));
+                    delete db.comandosCustom[nombre];
+                    saveDB(db);
+                    await sock.sendMessage(from, { text: `🗑️ Comando *.${nombre}* eliminado.` }, { quoted: m });
+                    return;
+                }
+
+                if (command === 'cmds' || command === 'listacmd') {
+                    const keys = Object.keys(db.comandosCustom || {});
+                    if (!keys.length) {
+                        return sock.sendMessage(from, { text: '📭 No hay comandos personalizados creados.' }, { quoted: m });
+                    }
+                    const lista = keys.map(k => `• .${k}${db.comandosCustom[k].hasImage ? ' (con foto)' : ''}`).join('\n');
+                    await sock.sendMessage(from, { text: `📌 *Comandos personalizados:*\n${lista}` }, { quoted: m });
+                    return;
+                }
+
+                // --------------------------------------------------
+                // COMANDOS EXTRA LEGACY
+                // --------------------------------------------------
                 const comandosExtra = ['diamantes', 'actas', 'rfc', 'seguidores', 'ofertas', 'certificados', 'infonavit', 'imss'];
                 const comandosSetExtra = comandosExtra.map(c => 'set' + c);
 
                 if (comandosExtra.includes(command)) {
-                    const text = db.textos[command] || `❌ Aún no hay información configurada para *${command.toUpperCase()}*.\n(Un admin debe configurarlo usando *.set${command}*).`;
+                    const text = db.textos[command] || `❌ Sin información para ${command.toUpperCase()}.`;
                     const imgPath = path.join(DATA_DIR, `img_${command}.jpg`);
                     if (fs.existsSync(imgPath)) {
-                        await sock.sendMessage(from, { image: { url: imgPath }, caption: text }, { quoted: m });
+                        await sock.sendMessage(from, { image: fs.readFileSync(imgPath), caption: text }, { quoted: m });
                     } else {
                         await sock.sendMessage(from, { text }, { quoted: m });
                     }
@@ -412,20 +787,36 @@ async function startBot() {
                     const buffer = await descargarImagen(m);
                     if (buffer) fs.writeFileSync(path.join(DATA_DIR, `img_${baseCmd}.jpg`), buffer);
                     if (!textoNuevo && !buffer && !db.textos[baseCmd]) {
-                        return sock.sendMessage(from, { text: `❌ Debes enviar información o una foto. Ejemplo: *.${command} Precios...*` }, { quoted: m });
+                        return sock.sendMessage(from, { text: `❌ Envía texto o foto.` }, { quoted: m });
                     }
                     saveDB(db);
-                    await sock.sendMessage(from, { text: `✅ Información de *${baseCmd.toUpperCase()}* actualizada correctamente.` }, { quoted: m });
+                    await sock.sendMessage(from, { text: `✅ ${baseCmd.toUpperCase()} actualizado.` }, { quoted: m });
                     return;
                 }
 
+                if (db.comandosCustom && db.comandosCustom[command]) {
+                    const item = db.comandosCustom[command];
+                    const imgPath = path.join(DATA_DIR, `custom_${command}.jpg`);
+                    if (item.hasImage && fs.existsSync(imgPath)) {
+                        await sock.sendMessage(from, { image: fs.readFileSync(imgPath), caption: item.texto || '' }, { quoted: m });
+                    } else {
+                        await sock.sendMessage(from, { text: item.texto || 'Sin contenido.' }, { quoted: m });
+                    }
+                    return;
+                }
+
+                // --------------------------------------------------
+                // COMANDOS BASE
+                // --------------------------------------------------
                 if (command === 'ayuda' || command === 'comandos') {
                     let text = `🤖 *LISTA DE COMANDOS - TIENDA SAMANTHA*\n\n`;
-                    text += `👤 *Comandos Públicos:*\n• *.menu / .tienda*\n• *.stock*\n• *.saldo*\n• *.comprar <producto>*\n• *.pago*\n• *.soporte*\n• *.diamantes / .actas / .rfc / .seguidores / .ofertas / .certificados / .infonavit / .imss*\n\n`;
-                    text += `👑 *Admins:*\n• *.versaldo @usuario*\n• *.historial @usuario*\n• *.addsaldo @usuario <cantidad>*\n• *.removesaldo @usuario <cantidad>*\n• *.setprecio <producto> <precio>*\n• *.addstock <producto> <datos>*\n• *.delstock <producto>*\n• *.setpago <info>*\n• *.set<comando> <texto/foto>*\n• *.ventas*\n• *.abrir / .cerrar*\n• *.todo <mensaje>*\n• *.promocion <texto>*\n• *.welcome / .bye <on/off>*\n• *.setwelcome / .setbye <texto/foto>*\n• *.expulsar / .kick @usuario*`;
+                    text += `👤 *Públicos:*\n• .musica <canción>\n• .video <canción>\n• .reporte [servicio]\n• .menu / .tienda\n• .stock / .saldo / .pago / .soporte\n• .comprar <producto>\n• .cmds\n\n`;
+                    text += `👑 *Admins:*\n• .crearcmd / .editcmd / .delcmd\n• .setadmin <numero>\n• .versaldo / .historial / .addsaldo / .removesaldo\n• .setprecio / .addstock / .delstock / .setpago\n• .ventas / .abrir / .cerrar / .todo / .promocion\n• .welcome / .bye / .setwelcome / .setbye / .expulsar`;
                     await sock.sendMessage(from, { text }, { quoted: m });
                 } else if (command === 'soporte') {
-                    await sock.sendMessage(from, { text: `🛠️ *Soporte - SAMANTHA LA HACKER*\n\n👉 wa.me/521XXXXXXXXXX` }, { quoted: m });
+                    const adminNum = (db.adminJid || ADMIN_JID || '').split('@')[0];
+                    const link = adminNum ? `wa.me/${adminNum}` : 'wa.me/521XXXXXXXXXX';
+                    await sock.sendMessage(from, { text: `🛠️ *Soporte - SAMANTHA LA HACKER*\n\n👉 ${link}` }, { quoted: m });
                 } else if (command === 'versaldo' || command === 'verbalance') {
                     if (!(await isAdmin())) return;
                     const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
@@ -435,7 +826,7 @@ async function startBot() {
                     for (const key in db.saldos) {
                         if (obtenerNumeroBase(key) === base) { userSaldo = db.saldos[key]; break; }
                     }
-                    await sock.sendMessage(from, { text: `💰 @${mentioned.split('@')[0]}: *$${userSaldo} MXN*`, mentions: [mentioned] }, { quoted: m });
+                    await sock.sendMessage(from, { text: `💰 @${mentioned.split('@')[0]}: $${userSaldo} MXN`, mentions: [mentioned] }, { quoted: m });
                 } else if (command === 'historial' || command === 'compras') {
                     if (!(await isAdmin())) return;
                     const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
@@ -444,7 +835,7 @@ async function startBot() {
                     const compras = (db.ventas || []).filter(v => obtenerNumeroBase(v.comprador) === base).slice(-20);
                     if (!compras.length) return sock.sendMessage(from, { text: `📁 Sin compras registradas.`, mentions: [mentioned] }, { quoted: m });
                     let text = `📜 *HISTORIAL*\n\n`;
-                    compras.forEach((v, i) => { text += `${i + 1}. *${v.producto.toUpperCase()}* - $${v.precio} MXN\n`; });
+                    compras.forEach((v, i) => { text += `${i + 1}. ${v.producto.toUpperCase()} - $${v.precio} MXN\n`; });
                     await sock.sendMessage(from, { text, mentions: [mentioned] }, { quoted: m });
                 } else if (command === 'expulsar' || command === 'kick') {
                     if (!(await isAdmin())) return;
@@ -456,12 +847,12 @@ async function startBot() {
                     if (!(await isAdmin())) return;
                     const promoText = args.join(' ');
                     if (!promoText) return;
-                    const metadata = await sock.groupMetadata(from);
+                    const metadata = await getCachedGroupMetadata(from);
                     const members = metadata.participants.map(p => p.id);
                     await sock.sendMessage(from, { text: `🚨 *¡NUEVA PROMOCIÓN!*\n\n${promoText}`, mentions: members });
                 } else if (command === 'todo' || command === 'todos') {
                     if (!(await isAdmin())) return;
-                    const metadata = await sock.groupMetadata(from);
+                    const metadata = await getCachedGroupMetadata(from);
                     const members = metadata.participants.map(p => p.id);
                     await sock.sendMessage(from, { text: args.join(' ') || '📣 *¡ATENCIÓN A TODOS!*', mentions: members }, { quoted: m });
                 } else if (command === 'welcome' || command === 'bye') {
@@ -484,19 +875,19 @@ async function startBot() {
                     saveDB(db);
                     await sock.sendMessage(from, { text: '✅ Guardado.' }, { quoted: m });
                 } else if (command === 'menu' || command === 'tienda') {
-                    let text = `🛒 *MENÚ DE TIENDA SAMANTHA*\n\n👤 *Saldo:* $${db.saldos[sender] || 0} MXN\n\n`;
+                    let text = `🛒 *MENÚ DE TIENDA SAMANTHA*\n\n👤 Saldo: $${db.saldos[sender] || 0} MXN\n\n`;
                     const productos = Object.keys(db.precios);
-                    if (!productos.length) text += `_Sin productos._\n`;
-                    else productos.forEach(p => { text += `• *${p.toUpperCase()}* - $${db.precios[p]} MXN (Stock: ${(db.stock[p] || []).length})\n`; });
+                    if (!productos.length) text += `Sin productos.\n`;
+                    else productos.forEach(p => { text += `• ${p.toUpperCase()} - $${db.precios[p]} MXN (Stock: ${(db.stock[p] || []).length})\n`; });
                     await sock.sendMessage(from, { text }, { quoted: m });
                 } else if (command === 'saldo') {
-                    await sock.sendMessage(from, { text: `💰 Saldo: *$${db.saldos[sender] || 0} MXN*` }, { quoted: m });
+                    await sock.sendMessage(from, { text: `💰 Saldo: $${db.saldos[sender] || 0} MXN` }, { quoted: m });
                 } else if (command === 'stock') {
                     let text = `📦 *STOCK:*\n\n`;
-                    for (const p in db.precios) text += `• *${p.toUpperCase()}*: ${(db.stock[p] || []).length}\n`;
+                    for (const p in db.precios) text += `• ${p.toUpperCase()}: ${(db.stock[p] || []).length}\n`;
                     await sock.sendMessage(from, { text }, { quoted: m });
                 } else if (command === 'pago') {
-                    await sock.sendMessage(from, { text: `${db.pago || 'Sin datos bancarios.'}\n\n*PAGOS DE TRANSFERENCIAS*` }, { quoted: m });
+                    await sock.sendMessage(from, { text: `${db.pago || 'Sin datos bancarios.'}\n\nPAGOS DE TRANSFERENCIAS` }, { quoted: m });
                 } else if (command === 'setpago') {
                     if (!(await isAdmin())) return;
                     db.pago = args.join(' ');
@@ -507,7 +898,7 @@ async function startBot() {
                     const ultimas = (db.ventas || []).slice(-30);
                     if (!ultimas.length) return sock.sendMessage(from, { text: '📈 Sin ventas.' }, { quoted: m });
                     let text = `📈 *VENTAS*\n\n`;
-                    ultimas.forEach((v, i) => { text += `${i + 1}. *${v.producto.toUpperCase()}* - $${v.precio} MXN\n`; });
+                    ultimas.forEach((v, i) => { text += `${i + 1}. ${v.producto.toUpperCase()} - $${v.precio} MXN\n`; });
                     await sock.sendMessage(from, { text, mentions: ultimas.map(v => v.comprador) }, { quoted: m });
                 } else if (command === 'abrir' || command === 'cerrar') {
                     if (!(await isAdmin())) return;
