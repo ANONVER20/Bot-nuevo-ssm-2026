@@ -196,7 +196,7 @@ function loadDB() {
             grupos: data.grupos || {},
             textos: data.textos || {},
             comandosCustom: data.comandosCustom || {},
-            adminJid: data.adminJid || ADMIN_JID || ''
+            adminJid: ADMIN_JID || data.adminJid || ''
         };
     } catch (error) {
         console.error('❌ ERROR LEYENDO db.json:', error);
@@ -436,7 +436,7 @@ async function startBot() {
 
                 function esOwnerPrivado() {
                     if (isGroup) return false;
-                    const adminTarget = db.adminJid || ADMIN_JID;
+                    const adminTarget = ADMIN_JID || db.adminJid;
                     if (!adminTarget) return true;
                     return obtenerNumeroBase(sender) === obtenerNumeroBase(adminTarget);
                 }
@@ -448,7 +448,8 @@ async function startBot() {
                         const senderBase = obtenerNumeroBase(sender);
                         const participant = metadata.participants.find(p => obtenerNumeroBase(p.id) === senderBase);
                         const isGroupAdmin = Boolean(participant && (participant.admin === 'admin' || participant.admin === 'superadmin'));
-                        const isBotOwner = Boolean(db.adminJid && obtenerNumeroBase(sender) === obtenerNumeroBase(db.adminJid));
+                        const adminRef = ADMIN_JID || db.adminJid;
+                        const isBotOwner = Boolean(adminRef && obtenerNumeroBase(sender) === obtenerNumeroBase(adminRef));
                         return isGroupAdmin || isBotOwner;
                     } catch (_) {
                         return false;
@@ -465,12 +466,6 @@ async function startBot() {
                     let buffer = Buffer.from([]);
                     for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
                     return buffer;
-                }
-
-                function resolverAdminDestino() {
-                    const target = db.adminJid || ADMIN_JID;
-                    if (!target) return null;
-                    return target.includes('@') ? target : `${target}@s.whatsapp.net`;
                 }
 
                 // --------------------------------------------------
@@ -558,9 +553,18 @@ async function startBot() {
 
                     if (reporteActual.paso === 'confirmar') {
                         if (['si', 'sí', 'confirmar', 'ok', 'va'].includes(limpio)) {
-                            const adminDestino = resolverAdminDestino();
+                            const rawAdmin = ADMIN_JID || db.adminJid || '';
+                            const digits = String(rawAdmin).replace(/\D/g, '');
                             const clienteNum = String(sender).split('@')[0].replace(/\D/g, '');
                             const fechaMx = new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' });
+
+                            if (!digits) {
+                                reportesPendientes.delete(reporteKey);
+                                await sock.sendMessage(from, {
+                                    text: '⚠️ Falta configurar ADMIN_NUMBER en Railway o usar *.setadmin <numero>* en privado.'
+                                }, { quoted: m });
+                                return;
+                            }
 
                             const msgAdmin =
                                 `🚨 *NUEVO REPORTE DE REPOSICIÓN*\n\n` +
@@ -574,61 +578,24 @@ async function startBot() {
                                 `🛠️ Falla: ${reporteActual.falla}\n` +
                                 `🕒 Enviado: ${fechaMx}`;
 
-                            if (!adminDestino) {
-                                reportesPendientes.delete(reporteKey);
-                                await sock.sendMessage(from, {
-                                    text: '⚠️ Falta configurar el WhatsApp privado del administrador (usa *.setadmin 522872998892* en privado).'
-                                }, { quoted: m });
-                                return;
-                            }
-
-                            const baseDigits = String(adminDestino).split('@')[0].replace(/\D/g, '');
-                            const candidatos = Array.from(new Set([
-                                adminDestino.endsWith('@s.whatsapp.net') ? adminDestino : `${baseDigits}@s.whatsapp.net`,
-                                baseDigits.startsWith('52') && !baseDigits.startsWith('521') ? `521${baseDigits.slice(2)}@s.whatsapp.net` : null,
-                                baseDigits.startsWith('521') ? `52${baseDigits.slice(3)}@s.whatsapp.net` : null
-                            ].filter(Boolean)));
-
-                            let enviado = false;
-                            let ultimoError = null;
-
-                            for (const jidCandidato of candidatos) {
-                                const targets = [jidCandidato];
+                            let destino = `${digits}@s.whatsapp.net`;
+                            try {
                                 if (typeof sock.onWhatsApp === 'function') {
-                                    try {
-                                        const num = jidCandidato.split('@')[0];
-                                        const check = await sock.onWhatsApp(num);
-                                        const valido = Array.isArray(check)
-                                            ? check.find(c => c?.exists && c?.jid && !String(c.jid).endsWith('@lid'))
-                                            : null;
-                                        if (valido?.jid && !targets.includes(valido.jid)) {
-                                            targets.unshift(valido.jid);
-                                        }
-                                    } catch (_) {}
+                                    const res = await sock.onWhatsApp(digits);
+                                    const info = Array.isArray(res) ? res[0] : null;
+                                    console.log('🔎 onWhatsApp admin:', JSON.stringify(info));
+                                    if (info?.exists && info?.jid) destino = info.jid;
                                 }
-
-                                for (const destinoFinal of targets) {
-                                    try {
-                                        await sock.sendMessage(destinoFinal, { text: msgAdmin });
-                                        enviado = true;
-                                        break;
-                                    } catch (errIntento) {
-                                        ultimoError = errIntento;
-                                        console.warn(`⚠️ Falló envío de reporte a ${destinoFinal}:`, errIntento?.message || errIntento);
-                                    }
-                                }
-                                if (enviado) break;
-                            }
-
-                            if (enviado) {
+                                await sock.sendMessage(destino, { text: msgAdmin });
                                 reportesPendientes.delete(reporteKey);
                                 await sock.sendMessage(from, {
                                     text: '✅ Datos confirmados y enviados a soporte por privado. En breve te ayudan con tu reposición.'
                                 }, { quoted: m });
-                            } else {
-                                console.error('❌ Error enviando reporte al admin:', ultimoError);
+                            } catch (errEnvio) {
+                                const code = errEnvio?.output?.statusCode || errEnvio?.data || errEnvio?.message || '400';
+                                console.error('❌ ERROR ENVIO ADMIN:', destino, code, errEnvio);
                                 await sock.sendMessage(from, {
-                                    text: `⚠️ No pude enviar el reporte al admin (${ultimoError?.data || ultimoError?.message || 'bad-request'}). Intenta de nuevo.`
+                                    text: `⚠️ No pude enviar el reporte al admin (${code}). Revisa los logs de Railway.`
                                 }, { quoted: m });
                             }
                             return;
@@ -938,7 +905,7 @@ async function startBot() {
                     text += `👑 *Admins:*\n• .crearcmd / .editcmd / .delcmd\n• .setadmin <numero>\n• .versaldo / .historial / .addsaldo / .removesaldo\n• .setprecio / .addstock / .delstock / .setpago\n• .ventas / .abrir / .cerrar / .todo / .promocion\n• .welcome / .bye / .setwelcome / .setbye / .expulsar`;
                     await sock.sendMessage(from, { text }, { quoted: m });
                 } else if (command === 'soporte') {
-                    const adminNum = (db.adminJid || ADMIN_JID || '').split('@')[0];
+                    const adminNum = (ADMIN_JID || db.adminJid || '').split('@')[0];
                     const link = adminNum ? `wa.me/${adminNum}` : 'wa.me/521XXXXXXXXXX';
                     await sock.sendMessage(from, { text: `🛠️ *Soporte - SAMANTHA LA HACKER*\n\n👉 ${link}` }, { quoted: m });
                 } else if (command === 'versaldo' || command === 'verbalance') {
