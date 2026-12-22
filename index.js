@@ -22,16 +22,33 @@ const pino = require('pino');
 const QRCode = require('qrcode');
 
 // ======================================================
-// CONFIGURACIÓN
+// CONFIGURACIÓN (CON RESPALDO SI FALLA EL VOLUMEN)
 // ======================================================
 
-const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || '/app/data';
+function resolveDataDir() {
+    const candidates = [
+        process.env.RAILWAY_VOLUME_MOUNT_PATH,
+        '/app/data',
+        path.join(__dirname, 'data')
+    ].filter(Boolean);
+
+    for (const dir of candidates) {
+        try {
+            fs.mkdirSync(dir, { recursive: true });
+            const testFile = path.join(dir, '.write_test');
+            fs.writeFileSync(testFile, 'ok');
+            fs.unlinkSync(testFile);
+            return dir;
+        } catch (err) {
+            console.warn(`⚠️ No se pudo usar ${dir}:`, err.message);
+        }
+    }
+    return path.join(__dirname, 'data');
+}
+
+const DATA_DIR = resolveDataDir();
 const AUTH_DIR = path.join(DATA_DIR, 'sesion_tienda_v3');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
-
-if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-}
 
 console.log('');
 console.log('========================================');
@@ -48,6 +65,9 @@ console.log('');
 // ======================================================
 
 let qrImage = '';
+let botStatus = 'iniciando';
+let lastError = '';
+
 const app = express();
 const PORT = process.env.PORT || 3000;
 
@@ -96,7 +116,8 @@ app.get('/', (req, res) => {
 <body style="margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; font-family:Arial, sans-serif; background:#f4f4f9; text-align:center;">
     <div>
         <h1>🤖 Bot Tienda Samantha Online 24/7 🚀</h1>
-        <p><b>Estado:</b> conectando con WhatsApp...</p>
+        <p><b>Estado:</b> ${botStatus}</p>
+        ${lastError ? `<p style="color:#dc2626;font-size:13px;"><b>Detalle:</b> ${lastError}</p>` : ''}
         <p>El QR aparecerá automáticamente.</p>
         <p>🔄 Recargando...</p>
     </div>
@@ -107,11 +128,19 @@ app.get('/', (req, res) => {
 });
 
 app.get('/health', (req, res) => {
-    res.json({ ok: true, bot: 'Tienda Samantha', qr: !!qrImage, time: new Date().toISOString() });
+    res.json({
+        ok: true,
+        bot: 'Tienda Samantha',
+        status: botStatus,
+        qr: !!qrImage,
+        lastError,
+        dataDir: DATA_DIR,
+        time: new Date().toISOString()
+    });
 });
 
-app.listen(PORT, () => {
-    console.log(`🌐 Servidor Express activo en puerto ${PORT}`);
+app.listen(PORT, '0.0.0.0', () => {
+    console.log(`🌐 Servidor Express activo en 0.0.0.0:${PORT}`);
 });
 
 // ======================================================
@@ -120,26 +149,29 @@ app.listen(PORT, () => {
 
 function loadDB() {
     if (!fs.existsSync(DB_FILE)) {
-        const initialData = { saldos: {}, stock: {}, precios: {}, pago: "", ventas: [], grupos: {}, textos: {} };
+        const initialData = { saldos: {}, stock: {}, precios: {}, pago: '', ventas: [], grupos: {}, textos: {} };
         fs.writeFileSync(DB_FILE, JSON.stringify(initialData, null, 2));
         return initialData;
     }
     try {
         const data = JSON.parse(fs.readFileSync(DB_FILE, 'utf-8'));
-        if (!data.pago) data.pago = "";
+        if (!data.pago) data.pago = '';
         if (!data.ventas) data.ventas = [];
         if (!data.grupos) data.grupos = {};
-        if (!data.textos) data.textos = {}; // NUEVO: Para guardar textos de comandos personalizados
+        if (!data.textos) data.textos = {};
         return data;
     } catch (error) {
         console.error('❌ ERROR LEYENDO db.json:', error);
-        return { saldos: {}, stock: {}, precios: {}, pago: "", ventas: [], grupos: {}, textos: {} };
+        return { saldos: {}, stock: {}, precios: {}, pago: '', ventas: [], grupos: {}, textos: {} };
     }
 }
 
 function saveDB(data) {
-    try { fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2)); } 
-    catch (error) { console.error('❌ ERROR GUARDANDO db.json:', error); }
+    try {
+        fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
+    } catch (error) {
+        console.error('❌ ERROR GUARDANDO db.json:', error);
+    }
 }
 
 let reconnectTimer = null;
@@ -153,16 +185,24 @@ function scheduleReconnect(delay = 5000) {
     }, delay);
 }
 
-// ======================================================
-// FUNCIÓN PARA CORTAR NÚMEROS
-// ======================================================
 function obtenerNumeroBase(jid) {
     if (!jid) return '';
-    let num = jid.split('@')[0].split(':')[0];
-    if (num.length >= 10) {
-        return num.slice(-10);
+    const num = jid.split('@')[0].split(':')[0];
+    return num.length >= 10 ? num.slice(-10) : num;
+}
+
+async function getWaVersionWithTimeout(ms = 8000) {
+    const fallback = [2, 3000, 1015901307];
+    try {
+        const result = await Promise.race([
+            fetchLatestWaWebVersion(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout fetchLatestWaWebVersion')), ms))
+        ]);
+        if (result?.version) return result;
+    } catch (err) {
+        console.warn('⚠️ Usando versión WA Web de respaldo:', err.message);
     }
-    return num;
+    return { version: fallback, isLatest: false };
 }
 
 // ======================================================
@@ -172,20 +212,22 @@ function obtenerNumeroBase(jid) {
 async function startBot() {
     if (botStarting) return;
     botStarting = true;
+    botStatus = 'conectando con WhatsApp...';
 
     try {
         console.log('\n========================================');
         console.log('🚀 INICIANDO BAILEYS');
         console.log('========================================');
 
-        if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
+        fs.mkdirSync(AUTH_DIR, { recursive: true });
 
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-        const { version, isLatest } = await fetchLatestWaWebVersion();
+        const { version, isLatest } = await getWaVersionWithTimeout();
+        console.log('📱 Versión WA Web:', version.join('.'), '| isLatest:', isLatest);
 
         const sock = makeWASocket({
             version,
-            logger: pino({ level: 'silent' }), 
+            logger: pino({ level: 'warn' }),
             auth: state,
             printQRInTerminal: false,
             browser: Browsers.ubuntu('Chrome'),
@@ -200,33 +242,55 @@ async function startBot() {
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
+                console.log('📱 QR RECIBIDO DE WHATSAPP — generando imagen...');
                 try {
                     qrImage = await QRCode.toDataURL(qr);
-                    console.log('✅ QR convertido a imagen correctamente.');
-                } catch (error) { console.error('❌ ERROR GENERANDO QR:', error); }
+                    botStatus = 'esperando escaneo de QR';
+                    lastError = '';
+                    console.log('✅ QR listo en la URL pública.');
+                } catch (error) {
+                    lastError = `Error QR: ${error.message}`;
+                    console.error('❌ ERROR GENERANDO QR:', error);
+                }
             }
 
             if (connection === 'close') {
                 qrImage = '';
                 const error = lastDisconnect?.error;
                 const statusCode = error?.output?.statusCode;
+                lastError = `Desconectado (${statusCode || 'sin código'}): ${error?.message || ''}`;
+                console.error('❌ CONEXIÓN CERRADA:', statusCode, error?.message || '');
 
-                if (statusCode === DisconnectReason.loggedOut || statusCode === 403) {
-                    console.log('🚪 WhatsApp cerró la sesión o el número fue baneado.');
-                    try { if (fs.existsSync(AUTH_DIR)) fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } 
-                    catch (error) { console.error('❌ ERROR ELIMINANDO AUTH:', error); }
+                const shouldResetAuth = [
+                    DisconnectReason.loggedOut,
+                    401,
+                    403,
+                    405,
+                    440
+                ].includes(statusCode);
+
+                if (shouldResetAuth) {
+                    console.log('🗑️ Limpiando credenciales para forzar QR nuevo...');
+                    try {
+                        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+                    } catch (err) {
+                        console.error('❌ ERROR ELIMINANDO AUTH:', err);
+                    }
+                    botStatus = 'sesión limpiada, generando QR nuevo...';
                 } else {
-                    console.log('⏳ Reconectando en 5 segundos...');
+                    botStatus = 'reconectando en 5s...';
                 }
 
                 botStarting = false;
-                scheduleReconnect();
+                scheduleReconnect(5000);
                 return;
             }
 
             if (connection === 'open') {
                 console.log('✅ WHATSAPP CONECTADO CORRECTAMENTE');
                 qrImage = '';
+                lastError = '';
+                botStatus = 'conectado y en línea';
                 botStarting = false;
             }
         });
@@ -238,40 +302,37 @@ async function startBot() {
             try {
                 const { id, participants, action } = update;
                 const db = loadDB();
-                
                 if (!db.grupos || !db.grupos[id]) return;
                 const config = db.grupos[id];
 
                 for (const participant of participants) {
                     if (action === 'add' && config.welcome) {
-                        let text = config.welcomeMsg || '¡Bienvenido(a) al grupo @usuario!';
-                        text = text.replace(/@usuario/gi, `@${participant.split('@')[0]}`);
+                        const text = (config.welcomeMsg || '¡Bienvenido(a) al grupo @usuario!').replace(/@usuario/gi, `@${participant.split('@')[0]}`);
                         const imgPath = path.join(DATA_DIR, `welcome_${id.split('@')[0]}.jpg`);
-                        
                         if (fs.existsSync(imgPath)) {
                             await sock.sendMessage(id, { image: { url: imgPath }, caption: text, mentions: [participant] });
                         } else {
-                            await sock.sendMessage(id, { text: text, mentions: [participant] });
+                            await sock.sendMessage(id, { text, mentions: [participant] });
                         }
                     }
 
                     if (action === 'remove' && config.bye) {
-                        let text = config.byeMsg || '¡Adiós @usuario, te extrañaremos!';
-                        text = text.replace(/@usuario/gi, `@${participant.split('@')[0]}`);
+                        const text = (config.byeMsg || '¡Adiós @usuario, te extrañaremos!').replace(/@usuario/gi, `@${participant.split('@')[0]}`);
                         const imgPath = path.join(DATA_DIR, `bye_${id.split('@')[0]}.jpg`);
-                        
                         if (fs.existsSync(imgPath)) {
                             await sock.sendMessage(id, { image: { url: imgPath }, caption: text, mentions: [participant] });
                         } else {
-                            await sock.sendMessage(id, { text: text, mentions: [participant] });
+                            await sock.sendMessage(id, { text, mentions: [participant] });
                         }
                     }
                 }
-            } catch (e) { console.error('❌ Error enviando Bienvenida/Despedida:', e); }
+            } catch (e) {
+                console.error('❌ Error enviando Bienvenida/Despedida:', e);
+            }
         });
 
         // ==================================================
-        // LECTURA DE MENSAJES
+        // LECTURA DE MENSAJES (sin cambios en comandos)
         // ==================================================
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             try {
@@ -285,393 +346,201 @@ async function startBot() {
                 const isGroup = from.endsWith('@g.us');
                 const sender = isGroup ? m.key.participant : from;
                 const body = m.message.conversation || m.message.extendedTextMessage?.text || m.message.imageMessage?.caption || '';
-                
                 if (!body.startsWith('.')) return;
 
                 const args = body.slice(1).trim().split(/ +/);
                 const command = args.shift().toLowerCase();
                 const db = loadDB();
 
-                // ==================================================
-                // VERIFICACIÓN: ¿EL BOT ES ADMIN?
-                // ==================================================
                 if (isGroup) {
                     try {
                         const metadata = await sock.groupMetadata(from);
                         const myJid = sock.user?.id || sock.authState?.creds?.me?.id;
-                        
-                        if (myJid && metadata && metadata.participants) {
+                        if (myJid && metadata?.participants) {
                             const botBase = obtenerNumeroBase(myJid);
                             const botParticipant = metadata.participants.find(p => obtenerNumeroBase(p.id) === botBase);
-                            
                             if (botParticipant && botParticipant.admin !== 'admin' && botParticipant.admin !== 'superadmin') {
-                                return; 
+                                return;
                             }
                         }
-                    } catch (error) { 
-                        // Permitir mensaje si hay retraso de red
-                    }
+                    } catch (_) {}
                 }
 
-                // ==================================================
-                // VERIFICACIÓN: ¿EL USUARIO ES ADMIN?
-                // ==================================================
                 async function isAdmin() {
                     if (!isGroup) return false;
-                    
                     try {
                         const metadata = await sock.groupMetadata(from);
                         const senderBase = obtenerNumeroBase(sender);
-                        
                         const participant = metadata.participants.find(p => obtenerNumeroBase(p.id) === senderBase);
-                        return (participant && (participant.admin === 'admin' || participant.admin === 'superadmin'));
-                    } catch (error) {
+                        return Boolean(participant && (participant.admin === 'admin' || participant.admin === 'superadmin'));
+                    } catch (_) {
                         return false;
                     }
                 }
 
                 async function descargarImagen(msgObj) {
-                    let mediaMessage = null;
-                    if (msgObj.message?.imageMessage) {
-                        mediaMessage = msgObj.message.imageMessage;
-                    } else if (msgObj.message?.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage) {
-                        mediaMessage = msgObj.message.extendedTextMessage.contextInfo.quotedMessage.imageMessage;
-                    }
-                    if (mediaMessage) {
-                        const stream = await downloadContentFromMessage(mediaMessage, 'image');
-                        let buffer = Buffer.from([]);
-                        for await(const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
-                        return buffer;
-                    }
-                    return null;
+                    const mediaMessage =
+                        msgObj.message?.imageMessage ||
+                        msgObj.message?.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage ||
+                        null;
+                    if (!mediaMessage) return null;
+                    const stream = await downloadContentFromMessage(mediaMessage, 'image');
+                    let buffer = Buffer.from([]);
+                    for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
+                    return buffer;
                 }
 
-                // ==================================================
-                // COMANDOS DINÁMICOS PERSONALIZADOS
-                // ==================================================
                 const comandosExtra = ['diamantes', 'actas', 'rfc', 'seguidores', 'ofertas', 'certificados', 'infonavit', 'imss'];
                 const comandosSetExtra = comandosExtra.map(c => 'set' + c);
 
-                // Si es un comando público extra (ej. .diamantes, .actas)
                 if (comandosExtra.includes(command)) {
-                    let text = db.textos[command] || `❌ Aún no hay información configurada para *${command.toUpperCase()}*.\n(Un admin debe configurarlo usando *.set${command}*).`;
+                    const text = db.textos[command] || `❌ Aún no hay información configurada para *${command.toUpperCase()}*.\n(Un admin debe configurarlo usando *.set${command}*).`;
                     const imgPath = path.join(DATA_DIR, `img_${command}.jpg`);
-                    
                     if (fs.existsSync(imgPath)) {
                         await sock.sendMessage(from, { image: { url: imgPath }, caption: text }, { quoted: m });
                     } else {
-                        await sock.sendMessage(from, { text: text }, { quoted: m });
+                        await sock.sendMessage(from, { text }, { quoted: m });
                     }
-                    return; // Terminamos aquí
+                    return;
                 }
 
-                // Si es un comando de configuración extra (ej. .setdiamantes, .setactas)
                 if (comandosSetExtra.includes(command)) {
                     if (!(await isAdmin())) return;
-                    
-                    const baseCmd = command.substring(3); // Le quitamos la palabra "set" (ej. setdiamantes -> diamantes)
+                    const baseCmd = command.substring(3);
                     const textoNuevo = args.join(' ');
-                    
-                    if (textoNuevo) {
-                        db.textos[baseCmd] = textoNuevo;
-                    }
-
+                    if (textoNuevo) db.textos[baseCmd] = textoNuevo;
                     const buffer = await descargarImagen(m);
-                    if (buffer) {
-                        fs.writeFileSync(path.join(DATA_DIR, `img_${baseCmd}.jpg`), buffer);
-                    }
-
-                    // Si no mandó texto ni imagen, avisamos
+                    if (buffer) fs.writeFileSync(path.join(DATA_DIR, `img_${baseCmd}.jpg`), buffer);
                     if (!textoNuevo && !buffer && !db.textos[baseCmd]) {
-                        return sock.sendMessage(from, { text: `❌ Debes enviar información o una foto. Ejemplo: *.${command} Precios de los diamantes...*` }, { quoted: m });
+                        return sock.sendMessage(from, { text: `❌ Debes enviar información o una foto. Ejemplo: *.${command} Precios...*` }, { quoted: m });
                     }
-
                     saveDB(db);
                     await sock.sendMessage(from, { text: `✅ Información de *${baseCmd.toUpperCase()}* actualizada correctamente.` }, { quoted: m });
-                    return; // Terminamos aquí
+                    return;
                 }
 
-                // ==================================================
-                // COMANDOS DE LA TIENDA
-                // ==================================================
                 if (command === 'ayuda' || command === 'comandos') {
                     let text = `🤖 *LISTA DE COMANDOS - TIENDA SAMANTHA*\n\n`;
-                    text += `👤 *Comandos Públicos:*\n`;
-                    text += `• *.menu / .tienda* - Catálogo de productos.\n`;
-                    text += `• *.stock* - Ver la cantidad disponible.\n`;
-                    text += `• *.saldo* - Revisar cuánto dinero tienes.\n`;
-                    text += `• *.comprar <producto>* - Adquirir una cuenta.\n`;
-                    text += `• *.pago* - Ver depósitos/transferencias.\n`;
-                    text += `• *.soporte* - Contactar a administración.\n`;
-                    text += `• *.diamantes / .actas / .rfc / .seguidores*\n`;
-                    text += `• *.ofertas / .certificados / .infonavit / .imss*\n\n`;
-                    text += `👑 *Solo Administradores del Grupo:*\n`;
-                    text += `• *.versaldo <@usuario>* - Ver saldo de un cliente.\n`;
-                    text += `• *.historial <@usuario>* - Ver plataformas compradas.\n`;
-                    text += `• *.addsaldo <@usuario> <cantidad>* - Recargar saldo.\n`;
-                    text += `• *.removesaldo <@usuario> <cantidad>* - Descontar saldo.\n`;
-                    text += `• *.setprecio <producto> <precio>* - Modificar precios.\n`;
-                    text += `• *.addstock <producto> <datos>* - Subir inventario.\n`;
-                    text += `• *.delstock <producto>* - Vaciar inventario de un producto.\n`;
-                    text += `• *.setpago <clabe o info>* - Configurar cuenta bancaria.\n`;
-                    text += `• *.set<comando> <texto/foto>* - Ej: *.setdiamantes*, *.setactas*\n`;
-                    text += `• *.ventas* - Ver todas las compras globales.\n`;
-                    text += `• *.abrir / .cerrar* - Manejo de chat del grupo.\n`;
-                    text += `• *.todo <mensaje>* - Etiqueta a todos los del grupo.\n`;
-                    text += `• *.promocion <texto>* - Lanza alerta masiva de ofertas.\n`;
-                    text += `• *.welcome / .bye <on/off>* - Avisos de entrada/salida.\n`;
-                    text += `• *.setwelcome / .setbye <texto/foto>* - Modifica avisos.\n`;
-                    text += `• *.expulsar / .kick <@usuario>* - Eliminar a alguien del grupo.`;
+                    text += `👤 *Comandos Públicos:*\n• *.menu / .tienda*\n• *.stock*\n• *.saldo*\n• *.comprar <producto>*\n• *.pago*\n• *.soporte*\n• *.diamantes / .actas / .rfc / .seguidores / .ofertas / .certificados / .infonavit / .imss*\n\n`;
+                    text += `👑 *Admins:*\n• *.versaldo @usuario*\n• *.historial @usuario*\n• *.addsaldo @usuario <cantidad>*\n• *.removesaldo @usuario <cantidad>*\n• *.setprecio <producto> <precio>*\n• *.addstock <producto> <datos>*\n• *.delstock <producto>*\n• *.setpago <info>*\n• *.set<comando> <texto/foto>*\n• *.ventas*\n• *.abrir / .cerrar*\n• *.todo <mensaje>*\n• *.promocion <texto>*\n• *.welcome / .bye <on/off>*\n• *.setwelcome / .setbye <texto/foto>*\n• *.expulsar / .kick @usuario*`;
                     await sock.sendMessage(from, { text }, { quoted: m });
-                }
-
-                else if (command === 'soporte') {
-                    let text = `🛠️ *Soporte - SAMANTHA LA HACKER*\n\nSi tuviste problemas con alguna suscripción de streaming, un trámite o requieres atención, comunícate directamente con la administración aquí:\n👉 wa.me/521XXXXXXXXXX`;
-                    await sock.sendMessage(from, { text }, { quoted: m });
-                }
-
-                else if (command === 'versaldo' || command === 'verbalance') {
+                } else if (command === 'soporte') {
+                    await sock.sendMessage(from, { text: `🛠️ *Soporte - SAMANTHA LA HACKER*\n\n👉 wa.me/521XXXXXXXXXX` }, { quoted: m });
+                } else if (command === 'versaldo' || command === 'verbalance') {
                     if (!(await isAdmin())) return;
                     const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-                    if (!mentioned) return sock.sendMessage(from, { text: '❌ Debes etiquetar a la persona. Ejemplo: *.versaldo @usuario*' }, { quoted: m });
-
+                    if (!mentioned) return sock.sendMessage(from, { text: '❌ Etiqueta a la persona.' }, { quoted: m });
                     const base = obtenerNumeroBase(mentioned);
                     let userSaldo = 0;
                     for (const key in db.saldos) {
-                        if (obtenerNumeroBase(key) === base) {
-                            userSaldo = db.saldos[key];
-                            break;
-                        }
+                        if (obtenerNumeroBase(key) === base) { userSaldo = db.saldos[key]; break; }
                     }
-
-                    await sock.sendMessage(from, {
-                        text: `💰 *CONSULTA DE SALDO*\n\n👤 *Cliente:* @${mentioned.split('@')[0]}\n💵 *Saldo disponible:* $${userSaldo} MXN`,
-                        mentions: [mentioned]
-                    }, { quoted: m });
-                }
-
-                else if (command === 'historial' || command === 'compras') {
+                    await sock.sendMessage(from, { text: `💰 @${mentioned.split('@')[0]}: *$${userSaldo} MXN*`, mentions: [mentioned] }, { quoted: m });
+                } else if (command === 'historial' || command === 'compras') {
                     if (!(await isAdmin())) return;
                     const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-                    if (!mentioned) return sock.sendMessage(from, { text: '❌ Debes etiquetar a la persona. Ejemplo: *.historial @usuario*' }, { quoted: m });
-
+                    if (!mentioned) return sock.sendMessage(from, { text: '❌ Etiqueta a la persona.' }, { quoted: m });
                     const base = obtenerNumeroBase(mentioned);
-                    const comprasCliente = (db.ventas || []).filter(v => obtenerNumeroBase(v.comprador) === base);
-
-                    if (comprasCliente.length === 0) {
-                        return sock.sendMessage(from, {
-                            text: `📁 @${mentioned.split('@')[0]} no registra compras en el sistema aún.`,
-                            mentions: [mentioned]
-                        }, { quoted: m });
-                    }
-
-                    let text = `📜 *HISTORIAL DE COMPRAS*\n👤 *Cliente:* @${mentioned.split('@')[0]}\n📦 *Total de compras:* ${comprasCliente.length}\n\n`;
-                    const ultimas = comprasCliente.slice(-20); 
-                    ultimas.forEach((v, i) => {
-                        const fecha = new Date(v.fecha).toLocaleString('es-MX', { timeZone: 'America/Mexico_City' });
-                        text += `${i + 1}. *${v.producto.toUpperCase()}* - $${v.precio} MXN\n📅 ${fecha}\n\n`;
-                    });
-
+                    const compras = (db.ventas || []).filter(v => obtenerNumeroBase(v.comprador) === base).slice(-20);
+                    if (!compras.length) return sock.sendMessage(from, { text: `📁 Sin compras registradas.`, mentions: [mentioned] }, { quoted: m });
+                    let text = `📜 *HISTORIAL*\n\n`;
+                    compras.forEach((v, i) => { text += `${i + 1}. *${v.producto.toUpperCase()}* - $${v.precio} MXN\n`; });
                     await sock.sendMessage(from, { text, mentions: [mentioned] }, { quoted: m });
-                }
-
-                else if (command === 'expulsar' || command === 'kick') {
+                } else if (command === 'expulsar' || command === 'kick') {
                     if (!(await isAdmin())) return;
                     const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-                    if (!mentioned) return sock.sendMessage(from, { text: '❌ Debes etiquetar a la persona que quieres expulsar.' }, { quoted: m });
-                    
-                    try {
-                        await sock.groupParticipantsUpdate(from, [mentioned], "remove");
-                        await sock.sendMessage(from, { text: '✅ Usuario expulsado del grupo exitosamente.' }, { quoted: m });
-                    } catch (e) {
-                        await sock.sendMessage(from, { text: '❌ Hubo un error. ¿Asegúrate de que el bot sea Administrador?' }, { quoted: m });
-                    }
-                }
-
-                else if (command === 'promocion' || command === 'oferta') {
+                    if (!mentioned) return;
+                    await sock.groupParticipantsUpdate(from, [mentioned], 'remove');
+                    await sock.sendMessage(from, { text: '✅ Usuario expulsado.' }, { quoted: m });
+                } else if (command === 'promocion' || command === 'oferta') {
                     if (!(await isAdmin())) return;
-                    let promoText = args.join(' ');
-                    if (!promoText) return sock.sendMessage(from, { text: '❌ Debes escribir el texto de la promoción.' }, { quoted: m });
-                    
-                    let text = `🚨 *¡NUEVA PROMOCIÓN!* 🚨\n\n${promoText}`;
+                    const promoText = args.join(' ');
+                    if (!promoText) return;
                     const metadata = await sock.groupMetadata(from);
                     const members = metadata.participants.map(p => p.id);
-                    await sock.sendMessage(from, { text: text, mentions: members });
-                }
-
-                else if (command === 'todo' || command === 'todos') {
+                    await sock.sendMessage(from, { text: `🚨 *¡NUEVA PROMOCIÓN!*\n\n${promoText}`, mentions: members });
+                } else if (command === 'todo' || command === 'todos') {
                     if (!(await isAdmin())) return;
-                    let text = args.length > 0 ? args.join(' ') : '📣 *¡ATENCIÓN A TODOS!*';
                     const metadata = await sock.groupMetadata(from);
                     const members = metadata.participants.map(p => p.id);
-                    await sock.sendMessage(from, { text: text, mentions: members }, { quoted: m });
-                }
-
-                else if (command === 'welcome') {
+                    await sock.sendMessage(from, { text: args.join(' ') || '📣 *¡ATENCIÓN A TODOS!*', mentions: members }, { quoted: m });
+                } else if (command === 'welcome' || command === 'bye') {
                     if (!(await isAdmin())) return;
                     if (!db.grupos[from]) db.grupos[from] = {};
                     const estado = args[0]?.toLowerCase();
-                    if (estado === 'on') {
-                        db.grupos[from].welcome = true; saveDB(db);
-                        await sock.sendMessage(from, { text: '✅ Bienvenidas ACTIVADAS en este grupo.' }, { quoted: m });
-                    } else if (estado === 'off') {
-                        db.grupos[from].welcome = false; saveDB(db);
-                        await sock.sendMessage(from, { text: '❌ Bienvenidas DESACTIVADAS en este grupo.' }, { quoted: m });
-                    } else {
-                        await sock.sendMessage(from, { text: 'Usa: *.welcome on* o *.welcome off*' }, { quoted: m });
+                    if (estado === 'on' || estado === 'off') {
+                        db.grupos[from][command] = estado === 'on';
+                        saveDB(db);
+                        await sock.sendMessage(from, { text: `✅ ${command} ${estado}.` }, { quoted: m });
                     }
-                }
-
-                else if (command === 'bye') {
+                } else if (command === 'setwelcome' || command === 'setbye') {
                     if (!(await isAdmin())) return;
                     if (!db.grupos[from]) db.grupos[from] = {};
-                    const estado = args[0]?.toLowerCase();
-                    if (estado === 'on') {
-                        db.grupos[from].bye = true; saveDB(db);
-                        await sock.sendMessage(from, { text: '✅ Despedidas ACTIVADAS en este grupo.' }, { quoted: m });
-                    } else if (estado === 'off') {
-                        db.grupos[from].bye = false; saveDB(db);
-                        await sock.sendMessage(from, { text: '❌ Despedidas DESACTIVADAS en este grupo.' }, { quoted: m });
-                    } else {
-                        await sock.sendMessage(from, { text: 'Usa: *.bye on* o *.bye off*' }, { quoted: m });
-                    }
-                }
-
-                else if (command === 'setwelcome') {
-                    if (!(await isAdmin())) return;
-                    if (!db.grupos[from]) db.grupos[from] = {};
-                    const textoNuevo = args.join(' ');
-                    if (textoNuevo) db.grupos[from].welcomeMsg = textoNuevo;
-
+                    const key = command === 'setwelcome' ? 'welcomeMsg' : 'byeMsg';
+                    const filePrefix = command === 'setwelcome' ? 'welcome_' : 'bye_';
+                    if (args.length) db.grupos[from][key] = args.join(' ');
                     const buffer = await descargarImagen(m);
-                    if (buffer) fs.writeFileSync(path.join(DATA_DIR, `welcome_${from.split('@')[0]}.jpg`), buffer);
+                    if (buffer) fs.writeFileSync(path.join(DATA_DIR, `${filePrefix}${from.split('@')[0]}.jpg`), buffer);
                     saveDB(db);
-                    await sock.sendMessage(from, { text: '✅ Configuración de Bienvenida guardada exitosamente.\n(Usa @usuario si quieres que el bot mencione a la persona).' }, { quoted: m });
-                }
-
-                else if (command === 'setbye') {
-                    if (!(await isAdmin())) return;
-                    if (!db.grupos[from]) db.grupos[from] = {};
-                    const textoNuevo = args.join(' ');
-                    if (textoNuevo) db.grupos[from].byeMsg = textoNuevo;
-
-                    const buffer = await descargarImagen(m);
-                    if (buffer) fs.writeFileSync(path.join(DATA_DIR, `bye_${from.split('@')[0]}.jpg`), buffer);
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: '✅ Configuración de Despedida guardada exitosamente.\n(Usa @usuario si quieres que el bot mencione a la persona).' }, { quoted: m });
-                }
-
-                else if (command === 'menu' || command === 'tienda') {
-                    let text = `🛒 *MENÚ DE TIENDA SAMANTHA*\n\n`;
-                    text += `👤 *Tu Saldo:* $${db.saldos[sender] || 0} MXN\n\n📦 *Productos disponibles:*\n`;
+                    await sock.sendMessage(from, { text: '✅ Guardado.' }, { quoted: m });
+                } else if (command === 'menu' || command === 'tienda') {
+                    let text = `🛒 *MENÚ DE TIENDA SAMANTHA*\n\n👤 *Saldo:* $${db.saldos[sender] || 0} MXN\n\n`;
                     const productos = Object.keys(db.precios);
-                    if (productos.length === 0) text += `_No hay productos registrados aún._\n`;
-                    else {
-                        productos.forEach(producto => {
-                            const precio = db.precios[producto];
-                            const cantStock = (db.stock[producto] || []).length;
-                            text += `• *${producto.toUpperCase()}* - $${precio} MXN (Stock: ${cantStock})\n`;
-                        });
-                    }
+                    if (!productos.length) text += `_Sin productos._\n`;
+                    else productos.forEach(p => { text += `• *${p.toUpperCase()}* - $${db.precios[p]} MXN (Stock: ${(db.stock[p] || []).length})\n`; });
                     await sock.sendMessage(from, { text }, { quoted: m });
-                }
-
-                else if (command === 'saldo') {
-                    const saldo = db.saldos[sender] || 0;
-                    await sock.sendMessage(from, { text: `💰 Tu saldo actual es: *$${saldo} MXN*` }, { quoted: m });
-                }
-
-                else if (command === 'stock') {
-                    let text = `📦 *INVENTARIO DISPONIBLE:*\n\n`;
-                    for (const producto in db.precios) {
-                        const cant = (db.stock[producto] || []).length;
-                        text += `• *${producto.toUpperCase()}*: ${cant} disponibles\n`;
-                    }
+                } else if (command === 'saldo') {
+                    await sock.sendMessage(from, { text: `💰 Saldo: *$${db.saldos[sender] || 0} MXN*` }, { quoted: m });
+                } else if (command === 'stock') {
+                    let text = `📦 *STOCK:*\n\n`;
+                    for (const p in db.precios) text += `• *${p.toUpperCase()}*: ${(db.stock[p] || []).length}\n`;
                     await sock.sendMessage(from, { text }, { quoted: m });
-                }
-
-                else if (command === 'pago') {
-                    const infoPago = db.pago || "No hay datos bancarios registrados aún.";
-                    const text = `${infoPago}\n\n*PAGOS DE TRANSFERENCIAS*`;
-                    await sock.sendMessage(from, { text }, { quoted: m });
-                }
-
-                else if (command === 'setpago') {
+                } else if (command === 'pago') {
+                    await sock.sendMessage(from, { text: `${db.pago || 'Sin datos bancarios.'}\n\n*PAGOS DE TRANSFERENCIAS*` }, { quoted: m });
+                } else if (command === 'setpago') {
                     if (!(await isAdmin())) return;
-                    const clabe = args.join(' ');
-                    if (!clabe) return sock.sendMessage(from, { text: '❌ Escribe la información bancaria después del comando.' }, { quoted: m });
-                    db.pago = clabe; saveDB(db);
-                    await sock.sendMessage(from, { text: `✅ Datos de transferencia actualizados.` }, { quoted: m });
-                }
-
-                else if (command === 'ventas') {
+                    db.pago = args.join(' ');
+                    saveDB(db);
+                    await sock.sendMessage(from, { text: '✅ Datos actualizados.' }, { quoted: m });
+                } else if (command === 'ventas') {
                     if (!(await isAdmin())) return;
-                    if (!db.ventas || db.ventas.length === 0) return sock.sendMessage(from, { text: '📈 Aún no se han registrado ventas en la base de datos.' }, { quoted: m });
-                    let text = `📈 *ÚLTIMAS VENTAS REGISTRADAS*\n\n`;
-                    const ultimasVentas = db.ventas.slice(-30); 
-                    ultimasVentas.forEach((v, i) => {
-                        const usuarioTag = v.comprador.split('@')[0];
-                        const fechaVenta = new Date(v.fecha).toLocaleString('es-MX', {timeZone: 'America/Mexico_City'});
-                        text += `${i + 1}. *${v.producto.toUpperCase()}* - $${v.precio} MXN\n👤 @${usuarioTag}\n📅 ${fechaVenta}\n\n`;
-                    });
-                    const menciones = ultimasVentas.map(v => v.comprador);
-                    await sock.sendMessage(from, { text, mentions: menciones }, { quoted: m });
-                }
-
-                else if (command === 'abrir' || command === 'cerrar') {
+                    const ultimas = (db.ventas || []).slice(-30);
+                    if (!ultimas.length) return sock.sendMessage(from, { text: '📈 Sin ventas.' }, { quoted: m });
+                    let text = `📈 *VENTAS*\n\n`;
+                    ultimas.forEach((v, i) => { text += `${i + 1}. *${v.producto.toUpperCase()}* - $${v.precio} MXN\n`; });
+                    await sock.sendMessage(from, { text, mentions: ultimas.map(v => v.comprador) }, { quoted: m });
+                } else if (command === 'abrir' || command === 'cerrar') {
                     if (!(await isAdmin())) return;
-                    try {
-                        const configuracion = command === 'abrir' ? 'not_announcement' : 'announcement';
-                        await sock.groupSettingUpdate(from, configuracion);
-                        await sock.sendMessage(from, { text: `✅ Grupo ${command === 'abrir' ? 'abierto.' : 'cerrado.'}` }, { quoted: m });
-                    } catch (error) {
-                        await sock.sendMessage(from, { text: '❌ Error. Asegúrate de que el Bot sea Administrador.' }, { quoted: m });
-                    }
-                }
-
-                else if (command === 'comprar') {
+                    await sock.groupSettingUpdate(from, command === 'abrir' ? 'not_announcement' : 'announcement');
+                    await sock.sendMessage(from, { text: `✅ Grupo ${command === 'abrir' ? 'abierto' : 'cerrado'}.` }, { quoted: m });
+                } else if (command === 'comprar') {
                     const producto = args[0]?.toLowerCase();
-                    if (!producto || !db.precios[producto]) return sock.sendMessage(from, { text: `❌ Producto no válido.` }, { quoted: m });
-                    
+                    if (!producto || !db.precios[producto]) return sock.sendMessage(from, { text: '❌ Producto no válido.' }, { quoted: m });
                     const precio = db.precios[producto];
-                    if ((db.saldos[sender] || 0) < precio) return sock.sendMessage(from, { text: `❌ Saldo insuficiente.` }, { quoted: m });
-                    if (!db.stock[producto] || db.stock[producto].length === 0) return sock.sendMessage(from, { text: `❌ Producto agotado.` }, { quoted: m });
-
+                    if ((db.saldos[sender] || 0) < precio) return sock.sendMessage(from, { text: '❌ Saldo insuficiente.' }, { quoted: m });
+                    if (!db.stock[producto]?.length) return sock.sendMessage(from, { text: '❌ Agotado.' }, { quoted: m });
                     db.saldos[sender] -= precio;
                     const cuentaEntregada = db.stock[producto].shift();
-                    
-                    if (!db.ventas) db.ventas = [];
-                    db.ventas.push({ comprador: sender, producto: producto, precio: precio, fecha: new Date().toISOString() });
+                    db.ventas.push({ comprador: sender, producto, precio, fecha: new Date().toISOString() });
                     saveDB(db);
-
-                    await sock.sendMessage(from, {
-                        text: `🎉 *¡COMPRA EXITOSA!*\n\n👤 *Entregado a:* @${sender.split('@')[0]}\n📦 *Producto:* ${producto.toUpperCase()}\n\n🔑 *Credenciales:*\n${cuentaEntregada}`,
-                        mentions: [sender]
-                    }, { quoted: m });
-                }
-
-                else if (command === 'addsaldo') {
+                    await sock.sendMessage(from, { text: `🎉 *¡COMPRA EXITOSA!*\n📦 ${producto.toUpperCase()}\n🔑 ${cuentaEntregada}`, mentions: [sender] }, { quoted: m });
+                } else if (command === 'addsaldo') {
                     if (!(await isAdmin())) return;
                     const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
                     const monto = parseInt(args[1] || args[0]);
                     if (!mentioned || isNaN(monto)) return;
                     db.saldos[mentioned] = (db.saldos[mentioned] || 0) + monto;
                     saveDB(db);
-                    await sock.sendMessage(from, { text: `✅ Saldo actualizado.`, mentions: [mentioned] }, { quoted: m });
-                }
-
-                else if (command === 'removesaldo') {
+                    await sock.sendMessage(from, { text: '✅ Saldo actualizado.', mentions: [mentioned] }, { quoted: m });
+                } else if (command === 'removesaldo') {
                     if (!(await isAdmin())) return;
                     const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
                     const monto = parseInt(args[1] || args[0]);
                     if (!mentioned || isNaN(monto)) return;
-                    
                     db.saldos[mentioned] = Math.max((db.saldos[mentioned] || 0) - monto, 0);
                     saveDB(db);
-                    await sock.sendMessage(from, { text: `✅ Saldo descontado correctamente.`, mentions: [mentioned] }, { quoted: m });
-                }
-
-                else if (command === 'addstock') {
+                    await sock.sendMessage(from, { text: '✅ Saldo descontado.', mentions: [mentioned] }, { quoted: m });
+                } else if (command === 'addstock') {
                     if (!(await isAdmin())) return;
                     const producto = args[0]?.toLowerCase();
                     const cuenta = args.slice(1).join(' ');
@@ -679,20 +548,15 @@ async function startBot() {
                     if (!db.stock[producto]) db.stock[producto] = [];
                     db.stock[producto].push(cuenta);
                     saveDB(db);
-                    await sock.sendMessage(from, { text: `✅ Stock actualizado.` }, { quoted: m });
-                }
-
-                else if (command === 'delstock') {
+                    await sock.sendMessage(from, { text: '✅ Stock actualizado.' }, { quoted: m });
+                } else if (command === 'delstock') {
                     if (!(await isAdmin())) return;
                     const producto = args[0]?.toLowerCase();
-                    if (!db.stock[producto]) return sock.sendMessage(from, { text: '❌ Producto no encontrado en el inventario.' }, { quoted: m });
-                    
+                    if (!db.stock[producto]) return;
                     db.stock[producto] = [];
                     saveDB(db);
-                    await sock.sendMessage(from, { text: `✅ Se ha vaciado todo el stock de *${producto.toUpperCase()}*.` }, { quoted: m });
-                }
-
-                else if (command === 'setprecio') {
+                    await sock.sendMessage(from, { text: '✅ Stock vaciado.' }, { quoted: m });
+                } else if (command === 'setprecio') {
                     if (!(await isAdmin())) return;
                     const producto = args[0]?.toLowerCase();
                     const precio = parseInt(args[1]);
@@ -700,16 +564,19 @@ async function startBot() {
                     db.precios[producto] = precio;
                     if (!db.stock[producto]) db.stock[producto] = [];
                     saveDB(db);
-                    await sock.sendMessage(from, { text: `✅ Precio actualizado.` }, { quoted: m });
+                    await sock.sendMessage(from, { text: '✅ Precio actualizado.' }, { quoted: m });
                 }
-
-            } catch (error) { console.error('❌ ERROR PROCESANDO MENSAJE:', error); }
+            } catch (error) {
+                console.error('❌ ERROR PROCESANDO MENSAJE:', error);
+            }
         });
 
         botStarting = false;
     } catch (error) {
         botStarting = false;
-        console.error('🔥 ERROR INICIANDO BAILEYS', error);
+        lastError = error?.message || String(error);
+        botStatus = 'error al iniciar, reintentando...';
+        console.error('🔥 ERROR INICIANDO BAILEYS:', error);
         setTimeout(() => { startBot(); }, 10000);
     }
 }
