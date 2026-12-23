@@ -161,8 +161,19 @@ app.listen(PORT, '0.0.0.0', () => {
 });
 
 // ======================================================
-// BASE DE DATOS (ESCRITURA ATÓMICA)
+// BASE DE DATOS (ESCRITURA ATÓMICA + SANEAMIENTO)
 // ======================================================
+
+function sanitizeRecordatorios(rawMap) {
+    const clean = {};
+    if (!rawMap || typeof rawMap !== 'object') return clean;
+    for (const [key, val] of Object.entries(rawMap)) {
+        if (val && typeof val === 'object' && !Array.isArray(val)) {
+            clean[key] = val;
+        }
+    }
+    return clean;
+}
 
 function defaultDB() {
     return {
@@ -187,19 +198,24 @@ function loadDB() {
     }
     try {
         const data = JSON.parse(fs.readFileSync(DB_FILE, 'utf-8'));
-        return {
+        const recordatorios = sanitizeRecordatorios(data?.recordatorios);
+        const dbLimpias = {
             ...base,
-            ...data,
-            saldos: data.saldos || {},
-            stock: data.stock || {},
-            precios: data.precios || {},
-            ventas: Array.isArray(data.ventas) ? data.ventas : [],
-            grupos: data.grupos || {},
-            textos: data.textos || {},
-            comandosCustom: data.comandosCustom || {},
-            recordatorios: data.recordatorios || {},
-            adminJid: ADMIN_JID || data.adminJid || ''
+            ...(data && typeof data === 'object' ? data : {}),
+            saldos: data?.saldos && typeof data.saldos === 'object' ? data.saldos : {},
+            stock: data?.stock && typeof data.stock === 'object' ? data.stock : {},
+            precios: data?.precios && typeof data.precios === 'object' ? data.precios : {},
+            ventas: Array.isArray(data?.ventas) ? data.ventas : [],
+            grupos: data?.grupos && typeof data.grupos === 'object' ? data.grupos : {},
+            textos: data?.textos && typeof data.textos === 'object' ? data.textos : {},
+            comandosCustom: data?.comandosCustom && typeof data.comandosCustom === 'object' ? data.comandosCustom : {},
+            recordatorios,
+            adminJid: ADMIN_JID || data?.adminJid || ''
         };
+        if (data?.recordatorios && Object.keys(data.recordatorios).length !== Object.keys(recordatorios).length) {
+            saveDB(dbLimpias);
+        }
+        return dbLimpias;
     } catch (error) {
         console.error('❌ ERROR LEYENDO db.json:', error);
         return base;
@@ -208,8 +224,12 @@ function loadDB() {
 
 function saveDB(data) {
     try {
+        const payload = {
+            ...data,
+            recordatorios: sanitizeRecordatorios(data?.recordatorios)
+        };
         const tmpFile = `${DB_FILE}.tmp`;
-        fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2));
+        fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2));
         fs.renameSync(tmpFile, DB_FILE);
     } catch (error) {
         console.error('❌ ERROR GUARDANDO db.json:', error);
@@ -381,10 +401,15 @@ async function startBot() {
                         }).format(now);
 
                         const dbRec = loadDB();
-                        const recs = dbRec.recordatorios || {};
+                        const recs = sanitizeRecordatorios(dbRec.recordatorios);
                         let huboCambios = false;
 
                         for (const [id, r] of Object.entries(recs)) {
+                            if (!r || typeof r !== 'object') {
+                                delete dbRec.recordatorios[id];
+                                huboCambios = true;
+                                continue;
+                            }
                             if (r.activo === false) continue;
                             if (r.hora !== horaMx) continue;
                             if (r.ultimoEnvioFecha === fechaMx) continue;
@@ -410,7 +435,10 @@ async function startBot() {
                             huboCambios = true;
                         }
 
-                        if (huboCambios) saveDB(dbRec);
+                        if (huboCambios) {
+                            dbRec.recordatorios = recs;
+                            saveDB(dbRec);
+                        }
                     } catch (errRec) {
                         console.error('❌ Error enviando recordatorio automático:', errRec);
                     }
@@ -1209,7 +1237,7 @@ async function startBot() {
                         }, { quoted: m });
                     }
                     const sub = (args[0] || 'ver').toLowerCase();
-                    db.recordatorios = db.recordatorios || {};
+                    db.recordatorios = sanitizeRecordatorios(db.recordatorios);
 
                     const esHoraValida = (h) => /^([01]\d|2[0-3]):([0-5]\d)$/.test(String(h || ''));
 
@@ -1222,7 +1250,7 @@ async function startBot() {
                             .map(([id, r]) => {
                                 const estado = r.activo === false ? '⏸️ Pausado' : '🟢 Activo';
                                 const mediaTag = r.mediaType === 'image' ? ' 🖼️' : r.mediaType === 'video' ? ' 🎬' : '';
-                                return `• *${id}* | ⏰ ${r.hora}${mediaTag} | ${estado}\n  ${r.texto || '(sin texto)'}`;
+                                return `• *${id}* | ⏰ ${r.hora || '--:--'}${mediaTag} | ${estado}\n  ${r.texto || '(sin texto)'}`;
                             })
                             .join('\n\n');
                         return sock.sendMessage(from, { text: `⏰ *Recordatorios programados (MX):*\n\n${txt}` }, { quoted: m });
@@ -1236,7 +1264,7 @@ async function startBot() {
 
                         if (!id || !esHoraValida(hora) || (!texto && !media)) {
                             return sock.sendMessage(from, {
-                                text: '❌ Uso: *.recordatorio add <id> <HH:MM> <texto>* (puedes adjuntar o responder a una foto/video).\nEjemplo: *.recordatorio add promo1 18:30 Revisen ofertas*'
+                                text: '❌ Uso: *.recordatorio add <id> <HH:MM> <texto>* (puedes adjuntar o responder a una foto/video).\nEjemplo: *.recordatorio add combo1 10:00 Oferta del combo*'
                             }, { quoted: m });
                         }
 
@@ -1296,7 +1324,7 @@ async function startBot() {
                         const id = sanitizarNombreComando(args[1]);
                         if (!id) {
                             return sock.sendMessage(from, {
-                                text: `❌ Falta el ID.\nEjemplo: *.recordatorio ${sub} promo1*`
+                                text: `❌ Falta el ID.\nEjemplo: *.recordatorio ${sub} combo1*`
                             }, { quoted: m });
                         }
                         if (!db.recordatorios[id]) {
