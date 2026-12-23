@@ -489,7 +489,7 @@ async function startBot() {
                         reporteActual.paso = 'fechaCompra';
                         reportesPendientes.set(reporteKey, reporteActual);
                         await sock.sendMessage(from, {
-                            text: '📅 *Paso 2 de 6:* ¿Cuál fue la *fecha de compra*?\n(Ejemplo: `15/12/2026`)'
+                            text: '📅 *Paso 2 de 7:* ¿Cuál fue la *fecha de compra*?\n(Ejemplo: `15/12/2026`)'
                         }, { quoted: m });
                         return;
                     }
@@ -499,7 +499,7 @@ async function startBot() {
                         reporteActual.paso = 'fechaFalla';
                         reportesPendientes.set(reporteKey, reporteActual);
                         await sock.sendMessage(from, {
-                            text: '⚠️ *Paso 3 de 6:* ¿Cuál fue la *fecha de falla*?\n(Ejemplo: `22/12/2026`)'
+                            text: '⚠️ *Paso 3 de 7:* ¿Cuál fue la *fecha de falla*?\n(Ejemplo: `22/12/2026`)'
                         }, { quoted: m });
                         return;
                     }
@@ -509,7 +509,7 @@ async function startBot() {
                         reporteActual.paso = 'correo';
                         reportesPendientes.set(reporteKey, reporteActual);
                         await sock.sendMessage(from, {
-                            text: '✉️ *Paso 4 de 6:* Escribe el *correo* de la cuenta que falla:'
+                            text: '✉️ *Paso 4 de 7:* Escribe el *correo* de la cuenta que falla:'
                         }, { quoted: m });
                         return;
                     }
@@ -519,17 +519,27 @@ async function startBot() {
                         reporteActual.paso = 'contrasena';
                         reportesPendientes.set(reporteKey, reporteActual);
                         await sock.sendMessage(from, {
-                            text: '🔑 *Paso 5 de 6:* Escribe la *contraseña* de la cuenta que falla:'
+                            text: '🔑 *Paso 5 de 7:* Escribe la *contraseña* de la cuenta que falla:'
                         }, { quoted: m });
                         return;
                     }
 
                     if (reporteActual.paso === 'contrasena') {
                         reporteActual.contrasena = texto;
+                        reporteActual.paso = 'whatsappContacto';
+                        reportesPendientes.set(reporteKey, reporteActual);
+                        await sock.sendMessage(from, {
+                            text: '📱 *Paso 6 de 7:* Escribe tu *WhatsApp de contacto* (con lada):\n(Ejemplo: `522871234567`)'
+                        }, { quoted: m });
+                        return;
+                    }
+
+                    if (reporteActual.paso === 'whatsappContacto') {
+                        reporteActual.whatsappContacto = texto;
                         reporteActual.paso = 'falla';
                         reportesPendientes.set(reporteKey, reporteActual);
                         await sock.sendMessage(from, {
-                            text: '🛠️ *Paso 6 de 6:* Describe brevemente *qué falla tiene* la cuenta:'
+                            text: '🛠️ *Paso 7 de 7:* Describe brevemente *qué falla tiene* la cuenta:'
                         }, { quoted: m });
                         return;
                     }
@@ -547,6 +557,7 @@ async function startBot() {
                                 `• *Fecha de falla:* ${reporteActual.fechaFalla}\n` +
                                 `• *Correo:* ${reporteActual.correo}\n` +
                                 `• *Contraseña:* ${reporteActual.contrasena}\n` +
+                                `• *WhatsApp contacto:* ${reporteActual.whatsappContacto}\n` +
                                 `• *Falla:* ${reporteActual.falla}\n\n` +
                                 `Responde *SI* para enviar a soporte o *NO* / *CANCELAR* para anular.`
                         }, { quoted: m });
@@ -558,6 +569,7 @@ async function startBot() {
                             const rawAdmin = ADMIN_JID || db.adminJid || '';
                             const digits = String(rawAdmin).replace(/\D/g, '');
                             const clienteNum = String(sender).split('@')[0].replace(/\D/g, '');
+                            const contactoDigits = String(reporteActual.whatsappContacto || '').replace(/\D/g, '') || clienteNum;
                             const fechaMx = new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' });
 
                             if (!digits) {
@@ -571,6 +583,7 @@ async function startBot() {
                             const msgAdmin =
                                 `🚨 *NUEVO REPORTE DE REPOSICIÓN*\n\n` +
                                 `👤 Cliente: wa.me/${clienteNum}\n` +
+                                `📱 WhatsApp contacto: ${reporteActual.whatsappContacto} (wa.me/${contactoDigits})\n` +
                                 `📍 Origen: ${reporteActual.origenGrupo ? `Grupo (${reporteActual.origenGrupo})` : 'Chat privado'}\n` +
                                 `📺 Plataforma: ${reporteActual.plataforma}\n` +
                                 `📅 Fecha de compra: ${reporteActual.fechaCompra}\n` +
@@ -767,6 +780,7 @@ async function startBot() {
                         fechaFalla: '',
                         correo: '',
                         contrasena: '',
+                        whatsappContacto: '',
                         falla: '',
                         creadoEn: Date.now()
                     });
@@ -774,8 +788,8 @@ async function startBot() {
                     const msgPrivado =
                         `🛠️ *REPORTE DE CUENTA / REPOSICIÓN*\n\n` +
                         (plataformaInicial
-                            ? `📺 Plataforma: *${plataformaInicial}*\n\n📅 *Paso 2 de 6:* ¿Cuál fue la *fecha de compra*?\n(Ejemplo: \`15/12/2026\`)`
-                            : `📺 *Paso 1 de 6:* ¿Cuál es el *nombre de la plataforma* que falla?\n(Ejemplo: \`Netflix\`, \`Disney+\`, \`Max\`, etc.)`) +
+                            ? `📺 Plataforma: *${plataformaInicial}*\n\n📅 *Paso 2 de 7:* ¿Cuál fue la *fecha de compra*?\n(Ejemplo: \`15/12/2026\`)`
+                            : `📺 *Paso 1 de 7:* ¿Cuál es el *nombre de la plataforma* que falla?\n(Ejemplo: \`Netflix\`, \`Disney+\`, \`Max\`, etc.)`) +
                         `\n\n(Escribe *CANCELAR* en cualquier momento para salir.)`;
 
                     if (isGroup) {
