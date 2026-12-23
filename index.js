@@ -578,22 +578,58 @@ async function startBot() {
                                 `🛠️ Falla: ${reporteActual.falla}\n` +
                                 `🕒 Enviado: ${fechaMx}`;
 
-                            let destino = `${digits}@s.whatsapp.net`;
+                            let destinos = [];
+                            if (db.adminJid && String(db.adminJid).endsWith('@lid')) {
+                                destinos.push(String(db.adminJid));
+                            }
+
                             try {
                                 if (typeof sock.onWhatsApp === 'function') {
                                     const res = await sock.onWhatsApp(digits);
                                     const info = Array.isArray(res) ? res[0] : null;
                                     console.log('🔎 onWhatsApp admin:', JSON.stringify(info));
-                                    if (info?.exists && info?.jid) destino = info.jid;
+                                    if (info?.lid) destinos.push(info.lid);
+                                    if (info?.jid) destinos.push(info.jid);
                                 }
-                                await sock.sendMessage(destino, { text: msgAdmin });
+                            } catch (errCheck) {
+                                console.warn('⚠️ Error en onWhatsApp:', errCheck?.message);
+                            }
+
+                            destinos.push(`${digits}@s.whatsapp.net`);
+                            if (digits.startsWith('521')) destinos.push(`52${digits.slice(3)}@s.whatsapp.net`);
+                            if (digits.startsWith('52') && !digits.startsWith('521')) destinos.push(`521${digits.slice(2)}@s.whatsapp.net`);
+                            destinos = Array.from(new Set(destinos.filter(Boolean)));
+
+                            let enviado = false;
+                            let destinoExitoso = '';
+                            let ultimoError = null;
+
+                            for (const destino of destinos) {
+                                try {
+                                    console.log('📤 Intentando enviar reporte a:', destino);
+                                    await sock.sendMessage(destino, { text: msgAdmin });
+                                    console.log('✅ Reporte enviado correctamente a:', destino);
+                                    enviado = true;
+                                    destinoExitoso = destino;
+                                    break;
+                                } catch (errIntento) {
+                                    ultimoError = errIntento;
+                                    console.warn(`⚠️ Falló envío a ${destino}:`, errIntento?.data || errIntento?.output?.statusCode || errIntento?.message);
+                                }
+                            }
+
+                            if (enviado) {
+                                if (destinoExitoso && db.adminJid !== destinoExitoso) {
+                                    db.adminJid = destinoExitoso;
+                                    saveDB(db);
+                                }
                                 reportesPendientes.delete(reporteKey);
                                 await sock.sendMessage(from, {
                                     text: '✅ Datos confirmados y enviados a soporte por privado. En breve te ayudan con tu reposición.'
                                 }, { quoted: m });
-                            } catch (errEnvio) {
-                                const code = errEnvio?.output?.statusCode || errEnvio?.data || errEnvio?.message || '400';
-                                console.error('❌ ERROR ENVIO ADMIN:', destino, code, errEnvio);
+                            } else {
+                                const code = ultimoError?.data || ultimoError?.output?.statusCode || ultimoError?.message || '400';
+                                console.error('❌ ERROR ENVIO ADMIN:', code, ultimoError);
                                 await sock.sendMessage(from, {
                                     text: `⚠️ No pude enviar el reporte al admin (${code}). Revisa los logs de Railway.`
                                 }, { quoted: m });
