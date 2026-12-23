@@ -994,7 +994,7 @@ async function startBot() {
                     if (!(await isAdmin())) return;
                     const metadata = await getCachedGroupMetadata(from);
                     const members = metadata.participants.map(p => p.id);
-                    await sock.sendMessage(from, { text: args.join(' ') || '📣 *¡ATENCIÓN A TODOS!*', mentions: members }, { quoted: m });
+                    await sock.sendMessage(from, { text: args.join(' ') || '📣 *¡ATENCIÓN A TODOS!*', mentions: members });
                 } else if (command === 'welcome' || command === 'bye') {
                     if (!(await isAdmin())) return;
                     if (!db.grupos[from]) db.grupos[from] = {};
@@ -1046,15 +1046,45 @@ async function startBot() {
                     await sock.sendMessage(from, { text: `✅ Grupo ${command === 'abrir' ? 'abierto' : 'cerrado'}.` }, { quoted: m });
                 } else if (command === 'comprar') {
                     const producto = args[0]?.toLowerCase();
-                    if (!producto || !db.precios[producto]) return sock.sendMessage(from, { text: '❌ Producto no válido.' }, { quoted: m });
+                    if (!producto || !db.precios[producto]) {
+                        return sock.sendMessage(from, { text: '❌ Producto no válido.' }, { quoted: m });
+                    }
                     const precio = db.precios[producto];
-                    if ((db.saldos[sender] || 0) < precio) return sock.sendMessage(from, { text: '❌ Saldo insuficiente.' }, { quoted: m });
-                    if (!db.stock[producto]?.length) return sock.sendMessage(from, { text: '❌ Agotado.' }, { quoted: m });
-                    db.saldos[sender] -= precio;
+                    if ((db.saldos[sender] || 0) < precio) {
+                        return sock.sendMessage(from, { text: '❌ Saldo insuficiente.' }, { quoted: m });
+                    }
+                    if (!db.stock[producto]?.length) {
+                        return sock.sendMessage(from, { text: '❌ Agotado.' }, { quoted: m });
+                    }
+
                     const cuentaEntregada = db.stock[producto].shift();
+                    const msgPrivadoCompra =
+                        `🎉 *¡COMPRA EXITOSA!*\n\n` +
+                        `📦 *Producto:* ${producto.toUpperCase()}\n` +
+                        `💵 *Monto:* $${precio} MXN\n` +
+                        `🔑 *Datos / Cuenta:* ${cuentaEntregada}`;
+
+                    try {
+                        await sock.sendMessage(sender, { text: msgPrivadoCompra });
+                    } catch (errDm) {
+                        db.stock[producto].unshift(cuentaEntregada);
+                        console.error('❌ Error enviando compra por privado:', errDm);
+                        return sock.sendMessage(from, {
+                            text: '⚠️ No pude enviarte la cuenta por privado. Escríbeme primero al DM e intenta *.comprar* de nuevo.',
+                            mentions: [sender]
+                        }, { quoted: m });
+                    }
+
+                    db.saldos[sender] -= precio;
                     db.ventas.push({ comprador: sender, producto, precio, fecha: new Date().toISOString() });
                     saveDB(db);
-                    await sock.sendMessage(from, { text: `🎉 *¡COMPRA EXITOSA!*\n📦 ${producto.toUpperCase()}\n🔑 ${cuentaEntregada}`, mentions: [sender] }, { quoted: m });
+
+                    if (isGroup) {
+                        await sock.sendMessage(from, {
+                            text: `✅ @${sender.split('@')[0]}, tu compra de *${producto.toUpperCase()}* se envió por privado.`,
+                            mentions: [sender]
+                        }, { quoted: m });
+                    }
                 } else if (command === 'addsaldo') {
                     if (!(await isAdmin())) return;
                     const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
