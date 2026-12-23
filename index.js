@@ -63,6 +63,16 @@ function normalizarNumeroAdmin(raw) {
     return `${digits}@s.whatsapp.net`;
 }
 
+// Formatea número internacional (+52... o +1...) para mostrar en reportes
+function formatearTelefonoInternacional(raw) {
+    const digits = String(raw || '').replace(/\D/g, '');
+    if (!digits) return '';
+    if (digits.startsWith('521') && digits.length === 13) {
+        return `+52${digits.slice(3)}`;
+    }
+    return `+${digits}`;
+}
+
 const ADMIN_JID = normalizarNumeroAdmin(process.env.ADMIN_JID || process.env.ADMIN_NUMBER || '');
 
 console.log('');
@@ -487,7 +497,7 @@ async function startBot() {
                         reporteActual.paso = 'fechaCompra';
                         reportesPendientes.set(reporteKey, reporteActual);
                         await sock.sendMessage(from, {
-                            text: '📅 *Paso 2 de 6:* ¿Cuál fue la *fecha de compra*?\n(Ejemplo: `15/12/2026`)'
+                            text: '📅 *Paso 2 de 7:* ¿Cuál fue la *fecha de compra*?\n(Ejemplo: `15/12/2026`)'
                         }, { quoted: m });
                         return;
                     }
@@ -497,7 +507,7 @@ async function startBot() {
                         reporteActual.paso = 'fechaFalla';
                         reportesPendientes.set(reporteKey, reporteActual);
                         await sock.sendMessage(from, {
-                            text: '⚠️ *Paso 3 de 6:* ¿Cuál fue la *fecha de falla*?\n(Ejemplo: `22/12/2026`)'
+                            text: '⚠️ *Paso 3 de 7:* ¿Cuál fue la *fecha de falla*?\n(Ejemplo: `22/12/2026`)'
                         }, { quoted: m });
                         return;
                     }
@@ -507,7 +517,7 @@ async function startBot() {
                         reporteActual.paso = 'correo';
                         reportesPendientes.set(reporteKey, reporteActual);
                         await sock.sendMessage(from, {
-                            text: '✉️ *Paso 4 de 6:* Escribe el *correo* de la cuenta que falla:'
+                            text: '✉️ *Paso 4 de 7:* Escribe el *correo* de la cuenta que falla:'
                         }, { quoted: m });
                         return;
                     }
@@ -517,17 +527,35 @@ async function startBot() {
                         reporteActual.paso = 'contrasena';
                         reportesPendientes.set(reporteKey, reporteActual);
                         await sock.sendMessage(from, {
-                            text: '🔑 *Paso 5 de 6:* Escribe la *contraseña* de la cuenta que falla:'
+                            text: '🔑 *Paso 5 de 7:* Escribe la *contraseña* de la cuenta que falla:'
                         }, { quoted: m });
                         return;
                     }
 
                     if (reporteActual.paso === 'contrasena') {
                         reporteActual.contrasena = texto;
+                        reporteActual.paso = 'telefono';
+                        reportesPendientes.set(reporteKey, reporteActual);
+                        await sock.sendMessage(from, {
+                            text: '📞 *Paso 6 de 7:* Escribe tu *número de WhatsApp* para contactarte con lada *+52* o *+1*:\n(Ejemplo: `+522941234567` o `+13055550199`)'
+                        }, { quoted: m });
+                        return;
+                    }
+
+                    if (reporteActual.paso === 'telefono') {
+                        const digitosTel = texto.replace(/\D/g, '');
+                        if (!/^(52\d{10}|521\d{10}|1\d{10})$/.test(digitosTel)) {
+                            await sock.sendMessage(from, {
+                                text: '⚠️ Número inválido. Escríbelo con *+52* o *+1* (ej. `+522941234567` o `+13055550199`).'
+                            }, { quoted: m });
+                            return;
+                        }
+
+                        reporteActual.telefono = formatearTelefonoInternacional(digitosTel);
                         reporteActual.paso = 'falla';
                         reportesPendientes.set(reporteKey, reporteActual);
                         await sock.sendMessage(from, {
-                            text: '🛠️ *Paso 6 de 6:* Describe brevemente *qué falla tiene* la cuenta:'
+                            text: '🛠️ *Paso 7 de 7:* Describe brevemente *qué falla tiene* la cuenta:'
                         }, { quoted: m });
                         return;
                     }
@@ -545,6 +573,7 @@ async function startBot() {
                                 `• *Fecha de falla:* ${reporteActual.fechaFalla}\n` +
                                 `• *Correo:* ${reporteActual.correo}\n` +
                                 `• *Contraseña:* ${reporteActual.contrasena}\n` +
+                                `• *WhatsApp contacto:* ${reporteActual.telefono}\n` +
                                 `• *Falla:* ${reporteActual.falla}\n\n` +
                                 `Responde *SI* para enviar a soporte o *NO* / *CANCELAR* para anular.`
                         }, { quoted: m });
@@ -556,6 +585,7 @@ async function startBot() {
                             const rawAdmin = ADMIN_JID || db.adminJid || '';
                             const digits = String(rawAdmin).replace(/\D/g, '');
                             const clienteNum = String(sender).split('@')[0].replace(/\D/g, '');
+                            const telContactoDigits = String(reporteActual.telefono || '').replace(/\D/g, '');
                             const fechaMx = new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' });
 
                             if (!digits) {
@@ -569,6 +599,7 @@ async function startBot() {
                             const msgAdmin =
                                 `🚨 *NUEVO REPORTE DE REPOSICIÓN*\n\n` +
                                 `👤 Cliente: wa.me/${clienteNum}\n` +
+                                `📞 Contacto WhatsApp: ${reporteActual.telefono} (wa.me/${telContactoDigits})\n` +
                                 `📍 Origen: ${reporteActual.origenGrupo ? `Grupo (${reporteActual.origenGrupo})` : 'Chat privado'}\n` +
                                 `📺 Plataforma: ${reporteActual.plataforma}\n` +
                                 `📅 Fecha de compra: ${reporteActual.fechaCompra}\n` +
@@ -625,7 +656,7 @@ async function startBot() {
                                 }
                                 reportesPendientes.delete(reporteKey);
                                 await sock.sendMessage(from, {
-                                    text: '✅ Datos confirmados y enviados a soporte por privado. En breve te ayudan con tu reposición.'
+                                    text: `✅ Datos confirmados y enviados a soporte por privado. Te contactaremos al *${reporteActual.telefono}* en cuanto quede tu reposición.`
                                 }, { quoted: m });
                             } else {
                                 const code = ultimoError?.data || ultimoError?.output?.statusCode || ultimoError?.message || '400';
@@ -666,6 +697,42 @@ async function startBot() {
                             }
                         }
                     } catch (_) {}
+                }
+
+                // --------------------------------------------------
+                // INICIAR .reporte (EN PRIVADO O DESDE GRUPO)
+                // --------------------------------------------------
+                if (command === 'reporte') {
+                    let origenGrupo = '';
+                    if (isGroup) {
+                        try {
+                            const meta = await getCachedGroupMetadata(from);
+                            origenGrupo = meta?.subject || from;
+                        } catch (_) {
+                            origenGrupo = from;
+                        }
+                    }
+
+                    reportesPendientes.set(reporteKey, {
+                        paso: 'plataforma',
+                        origenGrupo,
+                        creadoEn: Date.now()
+                    });
+
+                    const destinoChat = isGroup ? sender : from;
+                    await sock.sendMessage(destinoChat, {
+                        text:
+                            '🛠️ *Reporte de reposición iniciado*\n\n' +
+                            '*Paso 1 de 7:* ¿Qué *plataforma* o servicio presenta falla?\n' +
+                            '(Escribe *CANCELAR* en cualquier momento para anular)'
+                    });
+
+                    if (isGroup) {
+                        await sock.sendMessage(from, {
+                            text: '📩 Te envié los pasos de tu reporte por chat privado.'
+                        }, { quoted: m });
+                    }
+                    return;
                 }
 
                 // --------------------------------------------------
@@ -729,373 +796,27 @@ async function startBot() {
                             await execFileAsync('yt-dlp', [
                                 '--no-playlist',
                                 '-f', 'best[ext=mp4][filesize<25M]/best[ext=mp4]/best',
-                                '--merge-output-format', 'mp4',
                                 '-o', mp4Path,
                                 video.url
-                            ], { timeout: 180000 });
-
-                            if (!fs.existsSync(mp4Path)) {
-                                throw new Error('No se generó el MP4');
-                            }
-
-                            await sock.sendMessage(from, {
-                                video: fs.readFileSync(mp4Path),
-                                mimetype: 'video/mp4',
-                                caption: `🎬 *${video.title}*`
-                            }, { quoted: m });
+                            ], { timeout: 150000 });
                             limpiarArchivoSeguro(mp4Path);
                         }
-                    } catch (err) {
-                        limpiarArchivoSeguro(`${baseOut}.mp3`);
-                        limpiarArchivoSeguro(`${baseOut}.mp4`);
-                        console.error('❌ Error descargando media:', err.message);
-                        await sock.sendMessage(from, {
-                            text: '⚠️ No se pudo descargar en este servidor (YouTube bloqueó la IP de Railway o falta yt-dlp/ffmpeg).'
-                        }, { quoted: m });
+                    } catch (errMedia) {
+                        console.error(`❌ Error en .${command}:`, errMedia?.message || errMedia);
+                        await sock.sendMessage(from, { text: `❌ No pude procesar el ${command}.` }, { quoted: m });
                     }
-                    return;
                 }
-
-                // --------------------------------------------------
-                // .reporte (AVISA EN GRUPO Y SIGUE EN PRIVADO)
-                // --------------------------------------------------
-                if (command === 'reporte') {
-                    const plataformaInicial = args.join(' ').trim();
-                    const primerPaso = plataformaInicial ? 'fechaCompra' : 'plataforma';
-
-                    reportesPendientes.set(reporteKey, {
-                        paso: primerPaso,
-                        origenGrupo: isGroup ? from : null,
-                        plataforma: plataformaInicial || '',
-                        fechaCompra: '',
-                        fechaFalla: '',
-                        correo: '',
-                        contrasena: '',
-                        falla: '',
-                        creadoEn: Date.now()
-                    });
-
-                    const msgPrivado =
-                        `🛠️ *REPORTE DE CUENTA / REPOSICIÓN*\n\n` +
-                        (plataformaInicial
-                            ? `📺 Plataforma: *${plataformaInicial}*\n\n📅 *Paso 2 de 6:* ¿Cuál fue la *fecha de compra*?\n(Ejemplo: \`15/12/2026\`)`
-                            : `📺 *Paso 1 de 6:* ¿Cuál es el *nombre de la plataforma* que falla?\n(Ejemplo: \`Netflix\`, \`Disney+\`, \`Max\`, etc.)`) +
-                        `\n\n(Escribe *CANCELAR* en cualquier momento para salir.)`;
-
-                    if (isGroup) {
-                        await sock.sendMessage(from, {
-                            text: '📩 Te estamos ayudando, revisa el chat privado que te he enviado para completar tu reporte y proteger tus datos.'
-                        }, { quoted: m });
-                    }
-
-                    try {
-                        await sock.sendMessage(sender, { text: msgPrivado });
-                    } catch (errPriv) {
-                        console.error('❌ Error enviando chat privado de reporte:', errPriv);
-                        reportesPendientes.delete(reporteKey);
-                        if (isGroup) {
-                            await sock.sendMessage(from, {
-                                text: '⚠️ No pude enviarte mensaje privado. Escríbeme primero en privado con *.reporte* para proteger tus datos.'
-                            }, { quoted: m });
-                        }
-                    }
-                    return;
-                }
-
-                if (command === 'cancelar') {
-                    if (reportesPendientes.delete(reporteKey)) {
-                        await sock.sendMessage(from, { text: '❌ Reporte cancelado.' }, { quoted: m });
-                    } else {
-                        await sock.sendMessage(from, { text: 'No tienes ningún reporte activo.' }, { quoted: m });
-                    }
-                    return;
-                }
-
-                if (command === 'setadmin') {
-                    if (isGroup) {
-                        return sock.sendMessage(from, { text: '⚠️ Usa *.setadmin <numero>* en chat privado.' }, { quoted: m });
-                    }
-                    if (!esOwnerPrivado()) return;
-                    const numero = (args[0] || sender.split('@')[0]).replace(/\D/g, '');
-                    if (numero.length < 10) {
-                        return sock.sendMessage(from, { text: '❌ Número inválido. Ejemplo: *.setadmin 522872998892*' }, { quoted: m });
-                    }
-                    db.adminJid = `${numero}@s.whatsapp.net`;
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: `✅ Admin privado configurado: ${db.adminJid}` }, { quoted: m });
-                    return;
-                }
-
-                // --------------------------------------------------
-                // COMANDOS DINÁMICOS
-                // --------------------------------------------------
-                if (command === 'crearcmd' || command === 'setcmd' || command === 'editcmd') {
-                    if (!(await isAdmin())) return;
-                    const nombre = sanitizarNombreComando(args[0]);
-                    if (!nombre) {
-                        return sock.sendMessage(from, {
-                            text: '❌ Nombre inválido (no uses `*`). Ejemplo: *.crearcmd netflix Cuenta demo...*'
-                        }, { quoted: m });
-                    }
-                    if (COMANDOS_RESERVADOS.has(nombre)) {
-                        return sock.sendMessage(from, { text: `❌ El comando *${nombre}* es reservado.` }, { quoted: m });
-                    }
-
-                    const textoNuevo = args.slice(1).join(' ').trim();
-                    const buffer = await descargarImagen(m);
-                    const imgPath = path.join(DATA_DIR, `custom_${nombre}.jpg`);
-                    const existente = db.comandosCustom[nombre];
-
-                    if (command === 'editcmd' && !existente) {
-                        return sock.sendMessage(from, { text: `❌ El comando *.${nombre}* no existe.` }, { quoted: m });
-                    }
-                    if (!textoNuevo && !buffer && !existente) {
-                        return sock.sendMessage(from, { text: `❌ Envía texto o foto para *.${nombre}*.` }, { quoted: m });
-                    }
-                    if (buffer) fs.writeFileSync(imgPath, buffer);
-
-                    db.comandosCustom[nombre] = {
-                        texto: textoNuevo || (existente ? existente.texto : ''),
-                        hasImage: buffer ? true : Boolean(existente && existente.hasImage && fs.existsSync(imgPath)),
-                        updatedAt: new Date().toISOString()
-                    };
-                    saveDB(db);
-                    await sock.sendMessage(from, {
-                        text: `✅ Comando *.${nombre}* ${existente ? 'actualizado' : 'creado'}.`
-                    }, { quoted: m });
-                    return;
-                }
-
-                if (command === 'delcmd' || command === 'borrarcomando') {
-                    if (!(await isAdmin())) return;
-                    const nombre = sanitizarNombreComando(args[0]);
-                    if (!nombre || !db.comandosCustom[nombre]) {
-                        return sock.sendMessage(from, { text: '❌ Ese comando personalizado no existe.' }, { quoted: m });
-                    }
-                    limpiarArchivoSeguro(path.join(DATA_DIR, `custom_${nombre}.jpg`));
-                    delete db.comandosCustom[nombre];
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: `🗑️ Comando *.${nombre}* eliminado.` }, { quoted: m });
-                    return;
-                }
-
-                if (command === 'cmds' || command === 'listacmd') {
-                    const keys = Object.keys(db.comandosCustom || {});
-                    if (!keys.length) {
-                        return sock.sendMessage(from, { text: '📭 No hay comandos personalizados creados.' }, { quoted: m });
-                    }
-                    const lista = keys.map(k => `• .${k}${db.comandosCustom[k].hasImage ? ' (con foto)' : ''}`).join('\n');
-                    await sock.sendMessage(from, { text: `📌 *Comandos personalizados:*\n${lista}` }, { quoted: m });
-                    return;
-                }
-
-                // --------------------------------------------------
-                // COMANDOS EXTRA LEGACY
-                // --------------------------------------------------
-                const comandosExtra = ['diamantes', 'actas', 'rfc', 'seguidores', 'ofertas', 'certificados', 'infonavit', 'imss'];
-                const comandosSetExtra = comandosExtra.map(c => 'set' + c);
-
-                if (comandosExtra.includes(command)) {
-                    const text = db.textos[command] || `❌ Sin información para ${command.toUpperCase()}.`;
-                    const imgPath = path.join(DATA_DIR, `img_${command}.jpg`);
-                    if (fs.existsSync(imgPath)) {
-                        await sock.sendMessage(from, { image: fs.readFileSync(imgPath), caption: text }, { quoted: m });
-                    } else {
-                        await sock.sendMessage(from, { text }, { quoted: m });
-                    }
-                    return;
-                }
-
-                if (comandosSetExtra.includes(command)) {
-                    if (!(await isAdmin())) return;
-                    const baseCmd = command.substring(3);
-                    const textoNuevo = args.join(' ');
-                    if (textoNuevo) db.textos[baseCmd] = textoNuevo;
-                    const buffer = await descargarImagen(m);
-                    if (buffer) fs.writeFileSync(path.join(DATA_DIR, `img_${baseCmd}.jpg`), buffer);
-                    if (!textoNuevo && !buffer && !db.textos[baseCmd]) {
-                        return sock.sendMessage(from, { text: `❌ Envía texto o foto.` }, { quoted: m });
-                    }
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: `✅ ${baseCmd.toUpperCase()} actualizado.` }, { quoted: m });
-                    return;
-                }
-
-                if (db.comandosCustom && db.comandosCustom[command]) {
-                    const item = db.comandosCustom[command];
-                    const imgPath = path.join(DATA_DIR, `custom_${command}.jpg`);
-                    if (item.hasImage && fs.existsSync(imgPath)) {
-                        await sock.sendMessage(from, { image: fs.readFileSync(imgPath), caption: item.texto || '' }, { quoted: m });
-                    } else {
-                        await sock.sendMessage(from, { text: item.texto || 'Sin contenido.' }, { quoted: m });
-                    }
-                    return;
-                }
-
-                // --------------------------------------------------
-                // COMANDOS BASE
-                // --------------------------------------------------
-                if (command === 'ayuda' || command === 'comandos') {
-                    let text = `🤖 *LISTA DE COMANDOS - TIENDA SAMANTHA*\n\n`;
-                    text += `👤 *Públicos:*\n• .musica <canción>\n• .video <canción>\n• .reporte [plataforma]\n• .menu / .tienda\n• .stock / .saldo / .pago / .soporte\n• .comprar <producto>\n• .cmds\n\n`;
-                    text += `👑 *Admins:*\n• .crearcmd / .editcmd / .delcmd\n• .setadmin <numero>\n• .versaldo / .historial / .addsaldo / .removesaldo\n• .setprecio / .addstock / .delstock / .setpago\n• .ventas / .abrir / .cerrar / .todo / .promocion\n• .welcome / .bye / .setwelcome / .setbye / .expulsar`;
-                    await sock.sendMessage(from, { text }, { quoted: m });
-                } else if (command === 'soporte') {
-                    const adminNum = (ADMIN_JID || db.adminJid || '').split('@')[0];
-                    const link = adminNum ? `wa.me/${adminNum}` : 'wa.me/521XXXXXXXXXX';
-                    await sock.sendMessage(from, { text: `🛠️ *Soporte - SAMANTHA LA HACKER*\n\n👉 ${link}` }, { quoted: m });
-                } else if (command === 'versaldo' || command === 'verbalance') {
-                    if (!(await isAdmin())) return;
-                    const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-                    if (!mentioned) return sock.sendMessage(from, { text: '❌ Etiqueta a la persona.' }, { quoted: m });
-                    const base = obtenerNumeroBase(mentioned);
-                    let userSaldo = 0;
-                    for (const key in db.saldos) {
-                        if (obtenerNumeroBase(key) === base) { userSaldo = db.saldos[key]; break; }
-                    }
-                    await sock.sendMessage(from, { text: `💰 @${mentioned.split('@')[0]}: $${userSaldo} MXN`, mentions: [mentioned] }, { quoted: m });
-                } else if (command === 'historial' || command === 'compras') {
-                    if (!(await isAdmin())) return;
-                    const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-                    if (!mentioned) return sock.sendMessage(from, { text: '❌ Etiqueta a la persona.' }, { quoted: m });
-                    const base = obtenerNumeroBase(mentioned);
-                    const compras = (db.ventas || []).filter(v => obtenerNumeroBase(v.comprador) === base).slice(-20);
-                    if (!compras.length) return sock.sendMessage(from, { text: `📁 Sin compras registradas.`, mentions: [mentioned] }, { quoted: m });
-                    let text = `📜 *HISTORIAL*\n\n`;
-                    compras.forEach((v, i) => { text += `${i + 1}. ${v.producto.toUpperCase()} - $${v.precio} MXN\n`; });
-                    await sock.sendMessage(from, { text, mentions: [mentioned] }, { quoted: m });
-                } else if (command === 'expulsar' || command === 'kick') {
-                    if (!(await isAdmin())) return;
-                    const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-                    if (!mentioned) return;
-                    await sock.groupParticipantsUpdate(from, [mentioned], 'remove');
-                    await sock.sendMessage(from, { text: '✅ Usuario expulsado.' }, { quoted: m });
-                } else if (command === 'promocion' || command === 'oferta') {
-                    if (!(await isAdmin())) return;
-                    const promoText = args.join(' ');
-                    if (!promoText) return;
-                    const metadata = await getCachedGroupMetadata(from);
-                    const members = metadata.participants.map(p => p.id);
-                    await sock.sendMessage(from, { text: `🚨 *¡NUEVA PROMOCIÓN!*\n\n${promoText}`, mentions: members });
-                } else if (command === 'todo' || command === 'todos') {
-                    if (!(await isAdmin())) return;
-                    const metadata = await getCachedGroupMetadata(from);
-                    const members = metadata.participants.map(p => p.id);
-                    await sock.sendMessage(from, { text: args.join(' ') || '📣 *¡ATENCIÓN A TODOS!*', mentions: members }, { quoted: m });
-                } else if (command === 'welcome' || command === 'bye') {
-                    if (!(await isAdmin())) return;
-                    if (!db.grupos[from]) db.grupos[from] = {};
-                    const estado = args[0]?.toLowerCase();
-                    if (estado === 'on' || estado === 'off') {
-                        db.grupos[from][command] = estado === 'on';
-                        saveDB(db);
-                        await sock.sendMessage(from, { text: `✅ ${command} ${estado}.` }, { quoted: m });
-                    }
-                } else if (command === 'setwelcome' || command === 'setbye') {
-                    if (!(await isAdmin())) return;
-                    if (!db.grupos[from]) db.grupos[from] = {};
-                    const key = command === 'setwelcome' ? 'welcomeMsg' : 'byeMsg';
-                    const filePrefix = command === 'setwelcome' ? 'welcome_' : 'bye_';
-                    if (args.length) db.grupos[from][key] = args.join(' ');
-                    const buffer = await descargarImagen(m);
-                    if (buffer) fs.writeFileSync(path.join(DATA_DIR, `${filePrefix}${from.split('@')[0]}.jpg`), buffer);
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: '✅ Guardado.' }, { quoted: m });
-                } else if (command === 'menu' || command === 'tienda') {
-                    let text = `🛒 *MENÚ DE TIENDA SAMANTHA*\n\n👤 Saldo: $${db.saldos[sender] || 0} MXN\n\n`;
-                    const productos = Object.keys(db.precios);
-                    if (!productos.length) text += `Sin productos.\n`;
-                    else productos.forEach(p => { text += `• ${p.toUpperCase()} - $${db.precios[p]} MXN (Stock: ${(db.stock[p] || []).length})\n`; });
-                    await sock.sendMessage(from, { text }, { quoted: m });
-                } else if (command === 'saldo') {
-                    await sock.sendMessage(from, { text: `💰 Saldo: $${db.saldos[sender] || 0} MXN` }, { quoted: m });
-                } else if (command === 'stock') {
-                    let text = `📦 *STOCK:*\n\n`;
-                    for (const p in db.precios) text += `• ${p.toUpperCase()}: ${(db.stock[p] || []).length}\n`;
-                    await sock.sendMessage(from, { text }, { quoted: m });
-                } else if (command === 'pago') {
-                    await sock.sendMessage(from, { text: `${db.pago || 'Sin datos bancarios.'}\n\nPAGOS DE TRANSFERENCIAS` }, { quoted: m });
-                } else if (command === 'setpago') {
-                    if (!(await isAdmin())) return;
-                    db.pago = args.join(' ');
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: '✅ Datos actualizados.' }, { quoted: m });
-                } else if (command === 'ventas') {
-                    if (!(await isAdmin())) return;
-                    const ultimas = (db.ventas || []).slice(-30);
-                    if (!ultimas.length) return sock.sendMessage(from, { text: '📈 Sin ventas.' }, { quoted: m });
-                    let text = `📈 *VENTAS*\n\n`;
-                    ultimas.forEach((v, i) => { text += `${i + 1}. ${v.producto.toUpperCase()} - $${v.precio} MXN\n`; });
-                    await sock.sendMessage(from, { text, mentions: ultimas.map(v => v.comprador) }, { quoted: m });
-                } else if (command === 'abrir' || command === 'cerrar') {
-                    if (!(await isAdmin())) return;
-                    await sock.groupSettingUpdate(from, command === 'abrir' ? 'not_announcement' : 'announcement');
-                    await sock.sendMessage(from, { text: `✅ Grupo ${command === 'abrir' ? 'abierto' : 'cerrado'}.` }, { quoted: m });
-                } else if (command === 'comprar') {
-                    const producto = args[0]?.toLowerCase();
-                    if (!producto || !db.precios[producto]) return sock.sendMessage(from, { text: '❌ Producto no válido.' }, { quoted: m });
-                    const precio = db.precios[producto];
-                    if ((db.saldos[sender] || 0) < precio) return sock.sendMessage(from, { text: '❌ Saldo insuficiente.' }, { quoted: m });
-                    if (!db.stock[producto]?.length) return sock.sendMessage(from, { text: '❌ Agotado.' }, { quoted: m });
-                    db.saldos[sender] -= precio;
-                    const cuentaEntregada = db.stock[producto].shift();
-                    db.ventas.push({ comprador: sender, producto, precio, fecha: new Date().toISOString() });
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: `🎉 *¡COMPRA EXITOSA!*\n📦 ${producto.toUpperCase()}\n🔑 ${cuentaEntregada}`, mentions: [sender] }, { quoted: m });
-                } else if (command === 'addsaldo') {
-                    if (!(await isAdmin())) return;
-                    const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-                    const monto = parseInt(args[1] || args[0]);
-                    if (!mentioned || isNaN(monto)) return;
-                    db.saldos[mentioned] = (db.saldos[mentioned] || 0) + monto;
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: '✅ Saldo actualizado.', mentions: [mentioned] }, { quoted: m });
-                } else if (command === 'removesaldo') {
-                    if (!(await isAdmin())) return;
-                    const mentioned = m.message.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
-                    const monto = parseInt(args[1] || args[0]);
-                    if (!mentioned || isNaN(monto)) return;
-                    db.saldos[mentioned] = Math.max((db.saldos[mentioned] || 0) - monto, 0);
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: '✅ Saldo descontado.', mentions: [mentioned] }, { quoted: m });
-                } else if (command === 'addstock') {
-                    if (!(await isAdmin())) return;
-                    const producto = args[0]?.toLowerCase();
-                    const cuenta = args.slice(1).join(' ');
-                    if (!producto || !cuenta) return;
-                    if (!db.stock[producto]) db.stock[producto] = [];
-                    db.stock[producto].push(cuenta);
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: '✅ Stock actualizado.' }, { quoted: m });
-                } else if (command === 'delstock') {
-                    if (!(await isAdmin())) return;
-                    const producto = args[0]?.toLowerCase();
-                    if (!db.stock[producto]) return;
-                    db.stock[producto] = [];
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: '✅ Stock vaciado.' }, { quoted: m });
-                } else if (command === 'setprecio') {
-                    if (!(await isAdmin())) return;
-                    const producto = args[0]?.toLowerCase();
-                    const precio = parseInt(args[1]);
-                    if (!producto || isNaN(precio)) return;
-                    db.precios[producto] = precio;
-                    if (!db.stock[producto]) db.stock[producto] = [];
-                    saveDB(db);
-                    await sock.sendMessage(from, { text: '✅ Precio actualizado.' }, { quoted: m });
-                }
-            } catch (error) {
-                console.error('❌ ERROR PROCESANDO MENSAJE:', error);
+            } catch (errMsg) {
+                console.error('❌ Error procesando mensaje:', errMsg);
             }
         });
 
+        return sock;
+    } catch (err) {
         botStarting = false;
-    } catch (error) {
-        botStarting = false;
-        lastError = error?.message || String(error);
-        botStatus = 'error al iniciar, reintentando...';
-        console.error('🔥 ERROR INICIANDO BAILEYS:', error);
-        setTimeout(() => { startBot(); }, 10000);
+        lastError = err?.message || 'Error al iniciar Baileys';
+        console.error('❌ ERROR EN startBot:', err);
+        scheduleReconnect(5000);
     }
 }
 
