@@ -174,6 +174,7 @@ function defaultDB() {
         grupos: {},
         textos: {},
         comandosCustom: {},
+        recordatorios: {},
         adminJid: ADMIN_JID
     };
 }
@@ -196,6 +197,7 @@ function loadDB() {
             grupos: data.grupos || {},
             textos: data.textos || {},
             comandosCustom: data.comandosCustom || {},
+            recordatorios: data.recordatorios || {},
             adminJid: ADMIN_JID || data.adminJid || ''
         };
     } catch (error) {
@@ -254,7 +256,8 @@ const COMANDOS_RESERVADOS = new Set([
     'setwelcome', 'setbye', 'menu', 'tienda', 'saldo', 'stock', 'pago', 'setpago',
     'ventas', 'abrir', 'cerrar', 'comprar', 'addsaldo', 'removesaldo', 'addstock',
     'delstock', 'setprecio', 'crearcmd', 'setcmd', 'editcmd', 'delcmd', 'borrarcomando',
-    'cmds', 'listacmd', 'reporte', 'cancelar', 'setadmin', 'musica', 'video'
+    'cmds', 'listacmd', 'reporte', 'cancelar', 'setadmin', 'musica', 'video',
+    'recordatorio', 'recordatorios'
 ]);
 
 async function getWaVersionWithTimeout(ms = 8000) {
@@ -359,6 +362,59 @@ async function startBot() {
                 lastError = '';
                 botStatus = 'conectado y en línea';
                 botStarting = false;
+
+                if (global.recordatoriosInterval) clearInterval(global.recordatoriosInterval);
+                global.recordatoriosInterval = setInterval(async () => {
+                    try {
+                        const now = new Date();
+                        const fechaMx = new Intl.DateTimeFormat('en-CA', {
+                            timeZone: 'America/Mexico_City',
+                            year: 'numeric',
+                            month: '2-digit',
+                            day: '2-digit'
+                        }).format(now);
+                        const horaMx = new Intl.DateTimeFormat('es-MX', {
+                            timeZone: 'America/Mexico_City',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            hour12: false
+                        }).format(now);
+
+                        const dbRec = loadDB();
+                        const recs = dbRec.recordatorios || {};
+                        let huboCambios = false;
+
+                        for (const [id, r] of Object.entries(recs)) {
+                            if (r.activo === false) continue;
+                            if (r.hora !== horaMx) continue;
+                            if (r.ultimoEnvioFecha === fechaMx) continue;
+                            if (!r.destino) continue;
+
+                            const mediaPath = r.mediaFile ? path.join(DATA_DIR, r.mediaFile) : null;
+                            if (r.mediaType === 'image' && mediaPath && fs.existsSync(mediaPath)) {
+                                await sock.sendMessage(r.destino, {
+                                    image: fs.readFileSync(mediaPath),
+                                    caption: r.texto || ''
+                                });
+                            } else if (r.mediaType === 'video' && mediaPath && fs.existsSync(mediaPath)) {
+                                await sock.sendMessage(r.destino, {
+                                    video: fs.readFileSync(mediaPath),
+                                    mimetype: 'video/mp4',
+                                    caption: r.texto || ''
+                                });
+                            } else {
+                                await sock.sendMessage(r.destino, { text: r.texto || `⏰ Recordatorio: ${id}` });
+                            }
+
+                            r.ultimoEnvioFecha = fechaMx;
+                            huboCambios = true;
+                        }
+
+                        if (huboCambios) saveDB(dbRec);
+                    } catch (errRec) {
+                        console.error('❌ Error enviando recordatorio automático:', errRec);
+                    }
+                }, 20000);
             }
         });
 
@@ -468,6 +524,26 @@ async function startBot() {
                     let buffer = Buffer.from([]);
                     for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
                     return buffer;
+                }
+
+                async function descargarMedia(msgObj) {
+                    const quoted = msgObj.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+                    const imgMsg = msgObj.message?.imageMessage || quoted?.imageMessage || null;
+                    const vidMsg = msgObj.message?.videoMessage || quoted?.videoMessage || null;
+
+                    if (imgMsg) {
+                        const stream = await downloadContentFromMessage(imgMsg, 'image');
+                        let buffer = Buffer.from([]);
+                        for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
+                        return { tipo: 'image', buffer, ext: 'jpg' };
+                    }
+                    if (vidMsg) {
+                        const stream = await downloadContentFromMessage(vidMsg, 'video');
+                        let buffer = Buffer.from([]);
+                        for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
+                        return { tipo: 'video', buffer, ext: 'mp4' };
+                    }
+                    return null;
                 }
 
                 // --------------------------------------------------
@@ -951,7 +1027,7 @@ async function startBot() {
                 if (command === 'ayuda' || command === 'comandos') {
                     let text = `🤖 *LISTA DE COMANDOS - TIENDA SAMANTHA*\n\n`;
                     text += `👤 *Públicos:*\n• .musica <canción>\n• .video <canción>\n• .reporte [plataforma]\n• .cancelar\n• .menu / .tienda\n• .stock / .saldo / .pago / .soporte\n• .comprar <producto>\n• .cmds / .listacmd\n• .diamantes / .actas / .rfc / .seguidores / .ofertas / .certificados / .infonavit / .imss\n\n`;
-                    text += `👑 *Admins:*\n• .crearcmd / .setcmd / .editcmd / .delcmd\n• .setadmin <numero>\n• .versaldo / .historial / .addsaldo / .removesaldo\n• .setprecio / .addstock / .delstock / .setpago\n• .ventas / .abrir / .cerrar / .todo / .promocion\n• .welcome / .bye / .setwelcome / .setbye / .expulsar\n• .setdiamantes / .setactas / .setrfc / .setseguidores / .setofertas / .setcertificados / .setinfonavit / .setimss`;
+                    text += `👑 *Admins:*\n• .crearcmd / .setcmd / .editcmd / .delcmd\n• .setadmin <numero>\n• .recordatorio add|editar|on|off|eliminar / .recordatorios\n• .versaldo / .historial / .addsaldo / .removesaldo\n• .setprecio / .addstock / .delstock / .setpago\n• .ventas / .abrir / .cerrar / .todo / .promocion\n• .welcome / .bye / .setwelcome / .setbye / .expulsar\n• .setdiamantes / .setactas / .setrfc / .setseguidores / .setofertas / .setcertificados / .setinfonavit / .setimss`;
                     await sock.sendMessage(from, { text }, { quoted: m });
                 } else if (command === 'soporte') {
                     const adminNum = (ADMIN_JID || db.adminJid || '').split('@')[0];
@@ -1126,6 +1202,120 @@ async function startBot() {
                     if (!db.stock[producto]) db.stock[producto] = [];
                     saveDB(db);
                     await sock.sendMessage(from, { text: '✅ Precio actualizado.' }, { quoted: m });
+                } else if (command === 'recordatorios' || command === 'recordatorio') {
+                    if (!(await isAdmin())) return;
+                    const sub = (args[0] || 'ver').toLowerCase();
+                    db.recordatorios = db.recordatorios || {};
+
+                    const esHoraValida = (h) => /^([01]\d|2[0-3]):([0-5]\d)$/.test(String(h || ''));
+
+                    if (sub === 'ver' || sub === 'lista') {
+                        const entries = Object.entries(db.recordatorios);
+                        if (!entries.length) {
+                            return sock.sendMessage(from, { text: '📭 No hay recordatorios guardados.' }, { quoted: m });
+                        }
+                        const txt = entries
+                            .map(([id, r]) => {
+                                const estado = r.activo === false ? '⏸️ Pausado' : '🟢 Activo';
+                                const mediaTag = r.mediaType === 'image' ? ' 🖼️' : r.mediaType === 'video' ? ' 🎬' : '';
+                                return `• *${id}* | ⏰ ${r.hora}${mediaTag} | ${estado}\n  ${r.texto || '(sin texto)'}`;
+                            })
+                            .join('\n\n');
+                        return sock.sendMessage(from, { text: `⏰ *Recordatorios programados (MX):*\n\n${txt}` }, { quoted: m });
+                    }
+
+                    if (sub === 'add' || sub === 'crear') {
+                        const id = sanitizarNombreComando(args[1]);
+                        const hora = args[2];
+                        const texto = args.slice(3).join(' ').trim();
+                        const media = await descargarMedia(m);
+
+                        if (!id || !esHoraValida(hora) || (!texto && !media)) {
+                            return sock.sendMessage(from, {
+                                text: '❌ Uso: *.recordatorio add <id> <HH:MM> <texto>* (puedes adjuntar o responder a una foto/video).\nEjemplo: *.recordatorio add promo1 18:30 Revisen ofertas*'
+                            }, { quoted: m });
+                        }
+
+                        if (media) {
+                            const mediaPath = path.join(DATA_DIR, `rec_${id}.${media.ext}`);
+                            fs.writeFileSync(mediaPath, media.buffer);
+                        }
+
+                        db.recordatorios[id] = {
+                            hora,
+                            texto: texto || '',
+                            destino: from,
+                            mediaType: media ? media.tipo : null,
+                            mediaFile: media ? `rec_${id}.${media.ext}` : null,
+                            activo: true,
+                            ultimoEnvioFecha: '',
+                            creadoEn: new Date().toISOString()
+                        };
+                        saveDB(db);
+                        return sock.sendMessage(from, {
+                            text: `✅ Recordatorio *${id}* guardado.\n⏰ Se enviará diario a las *${hora}* (MX) hasta que lo elimines.`
+                        }, { quoted: m });
+                    }
+
+                    if (sub === 'editar' || sub === 'edit') {
+                        const id = sanitizarNombreComando(args[1]);
+                        if (!id || !db.recordatorios[id]) {
+                            return sock.sendMessage(from, { text: '❌ Ese ID de recordatorio no existe. Usa *.recordatorios* para verlos.' }, { quoted: m });
+                        }
+
+                        const rec = db.recordatorios[id];
+                        let resto = args.slice(2);
+                        if (resto.length && esHoraValida(resto[0])) {
+                            rec.hora = resto.shift();
+                            rec.ultimoEnvioFecha = '';
+                        }
+                        const nuevoTexto = resto.join(' ').trim();
+                        if (nuevoTexto) rec.texto = nuevoTexto;
+
+                        const media = await descargarMedia(m);
+                        if (media) {
+                            if (rec.mediaFile) limpiarArchivoSeguro(path.join(DATA_DIR, rec.mediaFile));
+                            const mediaPath = path.join(DATA_DIR, `rec_${id}.${media.ext}`);
+                            fs.writeFileSync(mediaPath, media.buffer);
+                            rec.mediaType = media.tipo;
+                            rec.mediaFile = `rec_${id}.${media.ext}`;
+                        }
+
+                        rec.actualizadoEn = new Date().toISOString();
+                        saveDB(db);
+                        return sock.sendMessage(from, {
+                            text: `✏️ Recordatorio *${id}* actualizado.\n⏰ Hora: *${rec.hora}*`
+                        }, { quoted: m });
+                    }
+
+                    if (sub === 'on' || sub === 'off') {
+                        const id = sanitizarNombreComando(args[1]);
+                        if (!id || !db.recordatorios[id]) {
+                            return sock.sendMessage(from, { text: '❌ Ese ID de recordatorio no existe.' }, { quoted: m });
+                        }
+                        db.recordatorios[id].activo = (sub === 'on');
+                        saveDB(db);
+                        return sock.sendMessage(from, {
+                            text: `✅ Recordatorio *${id}* ${sub === 'on' ? 'reactivado' : 'pausado'}.`
+                        }, { quoted: m });
+                    }
+
+                    if (sub === 'eliminar' || sub === 'del' || sub === 'borrar') {
+                        const id = sanitizarNombreComando(args[1]);
+                        if (!id || !db.recordatorios[id]) {
+                            return sock.sendMessage(from, { text: '❌ Ese ID de recordatorio no existe.' }, { quoted: m });
+                        }
+                        if (db.recordatorios[id].mediaFile) {
+                            limpiarArchivoSeguro(path.join(DATA_DIR, db.recordatorios[id].mediaFile));
+                        }
+                        delete db.recordatorios[id];
+                        saveDB(db);
+                        return sock.sendMessage(from, { text: `🗑️ Recordatorio *${id}* eliminado.` }, { quoted: m });
+                    }
+
+                    return sock.sendMessage(from, {
+                        text: 'ℹ️ Subcomandos: `ver`, `add`, `editar`, `on`, `off`, `eliminar`.'
+                    }, { quoted: m });
                 }
             } catch (error) {
                 console.error('❌ ERROR PROCESANDO MENSAJE:', error);
