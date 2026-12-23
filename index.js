@@ -900,13 +900,27 @@ async function startBot() {
                 }
 
                 // --------------------------------------------------
+                // COMANDOS PERSONALIZADOS (PRIORIDAD SOBRE LEGACY)
+                // --------------------------------------------------
+                if (db.comandosCustom && Object.prototype.hasOwnProperty.call(db.comandosCustom, command)) {
+                    const item = db.comandosCustom[command];
+                    const imgPath = path.join(DATA_DIR, `custom_${command}.jpg`);
+                    if (item.hasImage && fs.existsSync(imgPath)) {
+                        await sock.sendMessage(from, { image: fs.readFileSync(imgPath), caption: item.texto || '' }, { quoted: m });
+                    } else {
+                        await sock.sendMessage(from, { text: item.texto || 'Sin contenido.' }, { quoted: m });
+                    }
+                    return;
+                }
+
+                // --------------------------------------------------
                 // COMANDOS EXTRA LEGACY
                 // --------------------------------------------------
                 const comandosExtra = ['diamantes', 'actas', 'rfc', 'seguidores', 'ofertas', 'certificados', 'infonavit', 'imss'];
                 const comandosSetExtra = comandosExtra.map(c => 'set' + c);
 
                 if (comandosExtra.includes(command)) {
-                    const text = db.textos[command] || `❌ Sin información para ${command.toUpperCase()}.`;
+                    const text = db.textos[command] || `❌ Sin información para ${command.toUpperCase()}. Usa .set${command} <texto> o .crearcmd ${command} <texto>.`;
                     const imgPath = path.join(DATA_DIR, `img_${command}.jpg`);
                     if (fs.existsSync(imgPath)) {
                         await sock.sendMessage(from, { image: fs.readFileSync(imgPath), caption: text }, { quoted: m });
@@ -931,24 +945,13 @@ async function startBot() {
                     return;
                 }
 
-                if (db.comandosCustom && db.comandosCustom[command]) {
-                    const item = db.comandosCustom[command];
-                    const imgPath = path.join(DATA_DIR, `custom_${command}.jpg`);
-                    if (item.hasImage && fs.existsSync(imgPath)) {
-                        await sock.sendMessage(from, { image: fs.readFileSync(imgPath), caption: item.texto || '' }, { quoted: m });
-                    } else {
-                        await sock.sendMessage(from, { text: item.texto || 'Sin contenido.' }, { quoted: m });
-                    }
-                    return;
-                }
-
                 // --------------------------------------------------
                 // COMANDOS BASE
                 // --------------------------------------------------
                 if (command === 'ayuda' || command === 'comandos') {
                     let text = `🤖 *LISTA DE COMANDOS - TIENDA SAMANTHA*\n\n`;
-                    text += `👤 *Públicos:*\n• .musica <canción>\n• .video <canción>\n• .reporte [plataforma]\n• .menu / .tienda\n• .stock / .saldo / .pago / .soporte\n• .comprar <producto>\n• .cmds\n\n`;
-                    text += `👑 *Admins:*\n• .crearcmd / .editcmd / .delcmd\n• .setadmin <numero>\n• .versaldo / .historial / .addsaldo / .removesaldo\n• .setprecio / .addstock / .delstock / .setpago\n• .ventas / .abrir / .cerrar / .todo / .promocion\n• .welcome / .bye / .setwelcome / .setbye / .expulsar`;
+                    text += `👤 *Públicos:*\n• .musica <canción>\n• .video <canción>\n• .reporte [plataforma]\n• .cancelar\n• .menu / .tienda\n• .stock / .saldo / .pago / .soporte\n• .comprar <producto>\n• .cmds / .listacmd\n• .diamantes / .actas / .rfc / .seguidores / .ofertas / .certificados / .infonavit / .imss\n\n`;
+                    text += `👑 *Admins:*\n• .crearcmd / .setcmd / .editcmd / .delcmd\n• .setadmin <numero>\n• .versaldo / .historial / .addsaldo / .removesaldo\n• .setprecio / .addstock / .delstock / .setpago\n• .ventas / .abrir / .cerrar / .todo / .promocion\n• .welcome / .bye / .setwelcome / .setbye / .expulsar\n• .setdiamantes / .setactas / .setrfc / .setseguidores / .setofertas / .setcertificados / .setinfonavit / .setimss`;
                     await sock.sendMessage(from, { text }, { quoted: m });
                 } else if (command === 'soporte') {
                     const adminNum = (ADMIN_JID || db.adminJid || '').split('@')[0];
