@@ -1203,7 +1203,11 @@ async function startBot() {
                     saveDB(db);
                     await sock.sendMessage(from, { text: '✅ Precio actualizado.' }, { quoted: m });
                 } else if (command === 'recordatorios' || command === 'recordatorio') {
-                    if (!(await isAdmin())) return;
+                    if (!(await isAdmin())) {
+                        return sock.sendMessage(from, {
+                            text: '⛔ Solo administradores pueden usar recordatorios.'
+                        }, { quoted: m });
+                    }
                     const sub = (args[0] || 'ver').toLowerCase();
                     db.recordatorios = db.recordatorios || {};
 
@@ -1290,13 +1294,21 @@ async function startBot() {
 
                     if (sub === 'on' || sub === 'off') {
                         const id = sanitizarNombreComando(args[1]);
-                        if (!id || !db.recordatorios[id]) {
-                            return sock.sendMessage(from, { text: '❌ Ese ID de recordatorio no existe.' }, { quoted: m });
+                        if (!id) {
+                            return sock.sendMessage(from, {
+                                text: `❌ Falta el ID.\nEjemplo: *.recordatorio ${sub} promo1*`
+                            }, { quoted: m });
+                        }
+                        if (!db.recordatorios[id]) {
+                            return sock.sendMessage(from, {
+                                text: `❌ El ID *${id}* no existe. Usa *.recordatorios* para ver los guardados.`
+                            }, { quoted: m });
                         }
                         db.recordatorios[id].activo = (sub === 'on');
+                        if (sub === 'on') db.recordatorios[id].ultimoEnvioFecha = '';
                         saveDB(db);
                         return sock.sendMessage(from, {
-                            text: `✅ Recordatorio *${id}* ${sub === 'on' ? 'reactivado' : 'pausado'}.`
+                            text: `✅ Recordatorio *${id}* ${sub === 'on' ? 'reactivado (🟢 Activo)' : 'pausado (⏸️ Pausado)'}.`
                         }, { quoted: m });
                     }
 
