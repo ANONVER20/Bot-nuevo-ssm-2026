@@ -266,8 +266,63 @@ function scheduleReconnect(delay = 5000) {
 
 function obtenerNumeroBase(jid) {
     if (!jid) return '';
-    const num = String(jid).split('@')[0].split(':')[0];
+
+    const valor = String(jid).trim();
+
+    if (valor.endsWith('@lid')) return '';
+
+    const num = valor
+        .split('@')[0]
+        .split(':')[0]
+        .replace(/\D/g, '');
+
     return num.length >= 10 ? num.slice(-10) : num;
+}
+function obtenerCandidatosTelefono(m, isGroup) {
+    const key = m?.key || {};
+
+    const candidatos = isGroup
+        ? [
+            key.participant,
+            key.participantPn,
+            key.participantAlt,
+            key.senderPn,
+            key.remoteJidAlt
+        ]
+        : [
+            key.remoteJid,
+            key.remoteJidAlt,
+            key.senderPn,
+            key.participantPn,
+            key.participantAlt
+        ];
+
+    return [...new Set(
+        candidatos.map(obtenerNumeroBase).filter(Boolean)
+    )];
+}
+
+function obtenerAdministradoresConfigurados(db) {
+    const valores = [
+        process.env.ADMIN_JID,
+        process.env.ADMIN_NUMBER,
+        process.env.ADMIN_EXTRA_NUMBERS,
+        db?.adminJid
+    ];
+
+    const numeros = new Set();
+
+    for (const valor of valores) {
+        if (!valor) continue;
+
+        for (const parte of String(valor).split(/[;,\s]+/)) {
+            const base = obtenerNumeroBase(parte);
+            if (base) numeros.add(base);
+        }
+    }
+
+    return numeros;
+
 }
 
 function sanitizarNombreComando(raw) {
@@ -555,26 +610,63 @@ async function startBot() {
                     return meta;
                 }
 
-                function esOwnerPrivado() {
-                    if (isGroup) return false;
-                    const adminTarget = ADMIN_JID || db.adminJid;
-                    if (!adminTarget) return true;
-                    return obtenerNumeroBase(sender) === obtenerNumeroBase(adminTarget);
-                }
+                const candidatosTelefono = obtenerCandidatosTelefono(m, isGroup);
+const administradoresConfigurados = obtenerAdministradoresConfigurados(db);
 
-                async function isAdmin() {
-                    if (!isGroup) return esOwnerPrivado();
-                    try {
-                        const metadata = await getCachedGroupMetadata(from);
-                        const senderBase = obtenerNumeroBase(sender);
-                        const participant = metadata.participants.find(p => obtenerNumeroBase(p.id) === senderBase);
-                        const isGroupAdmin = Boolean(participant && (participant.admin === 'admin' || participant.admin === 'superadmin'));
-                        const adminRef = ADMIN_JID || db.adminJid;
-                        const isBotOwner = Boolean(adminRef && obtenerNumeroBase(sender) === obtenerNumeroBase(adminRef));
-                        return isGroupAdmin || isBotOwner;
-                    } catch (_) {
-                        return false;
-                    }
+function esOwnerPrivado() {
+    if (isGroup) return false;
+
+    if (!administradoresConfigurados.size) return false;
+
+    return candidatosTelefono.some(numero =>
+        administradoresConfigurados.has(numero)
+    );
+}
+
+async function isAdmin() {
+    if (!isGroup) return esOwnerPrivado();
+
+    try {
+        const metadata = await getCachedGroupMetadata(from);
+
+        const participantesAdmin = metadata.participants.filter(p =>
+            p.admin === 'admin' || p.admin === 'superadmin'
+        );
+
+        const basesAdminGrupo = new Set();
+
+        for (const participante of participantesAdmin) {
+            for (const dato of [
+                participante.id,
+                participante.jid,
+                participante.phoneNumber,
+                participante.lid
+            ]) {
+                const base = obtenerNumeroBase(dato);
+
+                if (base) basesAdminGrupo.add(base);
+            }
+        }
+
+        const esAdminGrupo = candidatosTelefono.some(numero =>
+            basesAdminGrupo.has(numero)
+        );
+
+        const esPropietario = candidatosTelefono.some(numero =>
+            administradoresConfigurados.has(numero)
+        );
+
+        return esAdminGrupo || esPropietario;
+
+    } catch (error) {
+        console.warn(
+            'No se pudo comprobar administrador del grupo:',
+            error?.message
+        );
+
+        return false;
+    }
+	
                 }
 
                 async function descargarImagen(msgObj) {
@@ -1368,11 +1460,13 @@ async function startBot() {
                     if (command === 'setaviso' && (!Number.isInteger(n) || n < 0 || n > 365)) return responder('Uso: .setaviso hbo 3 (días antes, 0 a 365)');
                     db.configProductos[p] = { ...(db.configProductos[p] || {}), [command === 'setduracion' ? 'meses' : 'dias']: n };
                     saveDB(db); return responder('✅ Configuración guardada para próximas compras.');
-                } else if (['verstock', 'eliminarunidad', 'editarunidad'].includes(command)) {
-                    const owner = ADMIN_JID || db.adminJid;
-                    if (isGroup || !owner || obtenerNumeroBase(sender) !== obtenerNumeroBase(owner)) {
-                        return sock.sendMessage(from, { text: '⛔ Solo el propietario en privado.' });
-                    }
+               } else if (['verstock', 'eliminarunidad', 'editarunidad'].includes(command)) {
+    if (isGroup || !esOwnerPrivado()) {
+        return sock.sendMessage(from, {
+            text: '⛔ Solo los propietarios configurados pueden usar este comando en privado.'
+        });
+    }
+	
                     const producto = args[0]?.toLowerCase();
                     const unidades = db.stock[producto];
                     if (!Array.isArray(unidades)) return sock.sendMessage(from, { text: 'Producto no encontrado.' });
