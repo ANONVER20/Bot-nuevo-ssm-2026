@@ -175,8 +175,22 @@ function sanitizeRecordatorios(rawMap) {
     return clean;
 }
 
+function fechaTienda(iso) {
+    return new Intl.DateTimeFormat('es-MX', { timeZone: 'America/Mexico_City', day: '2-digit', month: 'long', year: 'numeric' }).format(new Date(iso));
+}
+function sumarMeses(fecha, meses) {
+    const d = new Date(fecha);
+    const dia = d.getUTCDate();
+    d.setUTCDate(1);
+    d.setUTCMonth(d.getUTCMonth() + meses);
+    const ultimo = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+    d.setUTCDate(Math.min(dia, ultimo));
+    return d;
+}
+
 function defaultDB() {
     return {
+        configProductos: {},
         saldos: {},
         stock: {},
         precios: {},
@@ -203,6 +217,7 @@ function loadDB() {
             ...base,
             ...(data && typeof data === 'object' ? data : {}),
             saldos: data?.saldos && typeof data.saldos === 'object' ? data.saldos : {},
+            configProductos: data?.configProductos && typeof data.configProductos === 'object' ? data.configProductos : {},
             stock: data?.stock && typeof data.stock === 'object' ? data.stock : {},
             precios: data?.precios && typeof data.precios === 'object' ? data.precios : {},
             ventas: Array.isArray(data?.ventas) ? data.ventas : [],
@@ -277,7 +292,7 @@ const COMANDOS_RESERVADOS = new Set([
     'ventas', 'abrir', 'cerrar', 'comprar', 'addsaldo', 'removesaldo', 'addstock',
     'delstock', 'setprecio', 'crearcmd', 'setcmd', 'editcmd', 'delcmd', 'borrarcomando',
     'cmds', 'listacmd', 'reporte', 'cancelar', 'setadmin', 'musica', 'video',
-    'recordatorio', 'recordatorios'
+    'verstock', 'editarunidad', 'eliminarunidad', 'recordatorio', 'recordatorios', 'delproducto', 'renombrar', 'setduracion', 'setaviso'
 ]);
 
 async function getWaVersionWithTimeout(ms = 8000) {
@@ -383,6 +398,26 @@ async function startBot() {
                 botStatus = 'conectado y en línea';
                 botStarting = false;
 
+                if (global.renovacionInterval) clearInterval(global.renovacionInterval);
+                const revisarRenovaciones = async () => {
+                    if (global.renovacionEnCurso) return;
+                    global.renovacionEnCurso = true;
+                    try {
+                        const ahora = Date.now();
+                        const pendientes = loadDB().ventas.filter(v => v.avisoEn && !v.avisoEnviado && !v.avisoCancelado && Date.parse(v.avisoEn) <= ahora);
+                        for (const v of pendientes) {
+                            try {
+                                await sock.sendMessage(v.comprador, { text: `⏰ *AVISO DE RENOVACIÓN*\n\n📦 ${v.producto.toUpperCase()}\n📅 Vence: ${fechaTienda(v.venceEn)}\n\nSi deseas renovar, contacta a la tienda.` });
+                                const actual = loadDB();
+                                const venta = actual.ventas.find(x => x.idVenta === v.idVenta);
+                                if (venta) { venta.avisoEnviado = true; saveDB(actual); }
+                            } catch (e) { console.error('Error aviso renovación:', e.message); }
+                        }
+                    } catch (e) { console.error('Error revisando renovaciones:', e.message); }
+                    finally { global.renovacionEnCurso = false; }
+                };
+                void revisarRenovaciones();
+                global.renovacionInterval = setInterval(revisarRenovaciones, 60000);
                 if (global.recordatoriosInterval) clearInterval(global.recordatoriosInterval);
                 global.recordatoriosInterval = setInterval(async () => {
                     try {
@@ -507,7 +542,7 @@ async function startBot() {
                 const body = bodyRaw.trim();
                 if (!body) return;
 
-                console.log('📩 MSG:', { isGroup, from, sender, body });
+                console.log('📩 Mensaje recibido');
 
                 const db = loadDB();
                 const reporteKey = obtenerNumeroBase(sender) || sender;
@@ -523,8 +558,7 @@ async function startBot() {
                 function esOwnerPrivado() {
                     if (isGroup) return false;
                     const adminTarget = ADMIN_JID || db.adminJid;
-                    if (!adminTarget) return true;
-                    return obtenerNumeroBase(sender) === obtenerNumeroBase(adminTarget);
+                    return ['2941575105', '2949413486'].includes(obtenerNumeroBase(sender));
                 }
 
                 async function isAdmin() {
@@ -1052,10 +1086,33 @@ async function startBot() {
                 // --------------------------------------------------
                 // COMANDOS BASE
                 // --------------------------------------------------
+                if (['verstock', 'editarunidad', 'eliminarunidad'].includes(command)) {
+                    if (!esOwnerPrivado()) return;
+                    const producto = args[0]?.toLowerCase();
+                    if (command === 'verstock') {
+                        const productos = producto ? [producto] : Object.keys(db.stock);
+                        const lines = productos.map(p => `*${p}*: ${(db.stock[p] || []).length} unidades` + (db.stock[p] || []).map((_, i) => `\n  Unidad ${i + 1}`).join(''));
+                        return sock.sendMessage(from, { text: lines.join('\n\n') || 'Sin stock.' });
+                    }
+                    const idx = Number(args[1]) - 1;
+                    if (!producto || !Number.isInteger(idx) || idx < 0 || !db.stock[producto] || idx >= db.stock[producto].length) return sock.sendMessage(from, { text: 'Unidad inválida.' });
+                    if (command === 'editarunidad') {
+                        const valor = args.slice(2).join(' ').trim();
+                        if (!valor) return sock.sendMessage(from, { text: 'Uso: .editarunidad producto 1 nuevo contenido' });
+                        db.stock[producto][idx] = valor;
+                    } else db.stock[producto].splice(idx, 1);
+                    saveDB(db);
+                    return sock.sendMessage(from, { text: '✅ Stock actualizado.' });
+                }
                 if (command === 'ayuda' || command === 'comandos') {
-                    let text = `🤖 *LISTA DE COMANDOS - TIENDA SAMANTHA*\n\n`;
-                    text += `👤 *Públicos:*\n• .musica <canción>\n• .video <canción>\n• .reporte [plataforma]\n• .cancelar\n• .menu / .tienda\n• .stock / .saldo / .pago / .soporte\n• .comprar <producto>\n• .cmds / .listacmd\n• .diamantes / .actas / .rfc / .seguidores / .ofertas / .certificados / .infonavit / .imss\n\n`;
-                    text += `👑 *Admins:*\n• .crearcmd / .setcmd / .editcmd / .delcmd\n• .setadmin <numero>\n• .recordatorio add|editar|on|off|eliminar / .recordatorios\n• .versaldo / .historial / .addsaldo / .removesaldo\n• .setprecio / .addstock / .delstock / .setpago\n• .ventas / .abrir / .cerrar / .todo / .promocion\n• .welcome / .bye / .setwelcome / .setbye / .expulsar\n• .setdiamantes / .setactas / .setrfc / .setseguidores / .setofertas / .setcertificados / .setinfonavit / .setimss`;
+                    let text = `╔══〔 👑 TIENDA SAMANTHA 〕══╗\n🤖 *MENÚ COMPLETO DE COMANDOS*\n╚══════════════════╝\n\n`;
+                    text += `👤 *CLIENTES*\n• .menu / .tienda — catálogo y precios\n• .stock — disponibilidad\n• .comprar producto — comprar\n• .saldo — consultar saldo\n• .pago — datos de pago\n• .soporte — contactar soporte\n• .reporte plataforma — reportar problema\n• .cancelar — cancelar proceso\n• .musica canción / .video canción\n• .cmds / .listacmd — comandos personalizados\n\n`;
+                    text += `🛍️ *SERVICIOS*\n• .diamantes / .actas / .rfc\n• .seguidores / .ofertas / .certificados\n• .infonavit / .imss\n\n`;
+                    text += `📦 *INVENTARIO Y PRODUCTOS*\n• .setprecio producto precio\n• .addstock producto contenido\n• .delstock producto (vacía el stock)\n• .verstock [producto] (privado, dueño)\n• .editarunidad producto número nuevo_contenido (privado, dueño)\n• .eliminarunidad producto número (privado, dueño)\n• .setduracion producto meses\n• .setaviso producto días\n• .renombrar / .delproducto\n\n`;
+                    text += `💰 *VENTAS Y SALDOS*\n• .ventas — últimas ventas\n• .versaldo / .verbalance — etiqueta a un cliente\n• .addsaldo / .removesaldo\n• .historial / .compras\n• .setpago datos de pago\n\n`;
+                    text += `👑 *GRUPO Y ADMINISTRACIÓN*\n• .setadmin número\n• .abrir / .cerrar / .expulsar\n• .todo / .promocion\n• .welcome / .bye\n• .setwelcome / .setbye\n\n`;
+                    text += `🛠️ *COMANDOS PERSONALIZADOS*\n• .crearcmd / .setcmd / .editcmd / .delcmd\n• .setdiamantes / .setactas / .setrfc\n• .setseguidores / .setofertas / .setcertificados\n• .setinfonavit / .setimss\n\n`;
+                    text += `⏰ *RECORDATORIOS*\n• .recordatorios — listar\n• .recordatorio add|editar|on|off|eliminar\n\n✨ Usa .ayuda para volver a ver este menú.`;
                     await sock.sendMessage(from, { text }, { quoted: m });
                 } else if (command === 'soporte') {
                     const adminNum = (ADMIN_JID || db.adminJid || '').split('@')[0];
@@ -1119,16 +1176,21 @@ async function startBot() {
                     saveDB(db);
                     await sock.sendMessage(from, { text: '✅ Guardado.' }, { quoted: m });
                 } else if (command === 'menu' || command === 'tienda') {
-                    let text = `🛒 *MENÚ DE TIENDA SAMANTHA*\n\n👤 Saldo: $${db.saldos[sender] || 0} MXN\n\n`;
+                    let text = `╔══〔 👑 TIENDA SAMANTHA 〕══╗\n\n💰 Saldo: $${db.saldos[sender] || 0} MXN\n\n`;
                     const productos = Object.keys(db.precios);
-                    if (!productos.length) text += `Sin productos.\n`;
-                    else productos.forEach(p => { text += `• ${p.toUpperCase()} - $${db.precios[p]} MXN (Stock: ${(db.stock[p] || []).length})\n`; });
+                    if (!productos.length) text += 'Sin productos.\n';
+                    for (const p of productos) {
+                        const meses = db.configProductos[p]?.meses || 1;
+                        text += `✦ *${p.toUpperCase()}* · $${db.precios[p]} MXN\n   📦 ${(db.stock[p] || []).length} disponibles · ${meses} mes(es)\n\n`;
+                    }
+                    text += '🛒 Compra con *.comprar producto*\n╚══════════════════╝';
                     await sock.sendMessage(from, { text }, { quoted: m });
                 } else if (command === 'saldo') {
                     await sock.sendMessage(from, { text: `💰 Saldo: $${db.saldos[sender] || 0} MXN` }, { quoted: m });
                 } else if (command === 'stock') {
-                    let text = `📦 *STOCK:*\n\n`;
-                    for (const p in db.precios) text += `• ${p.toUpperCase()}: ${(db.stock[p] || []).length}\n`;
+                    let text = '╔══〔 📦 INVENTARIO 〕══╗\n\n';
+                    for (const p of Object.keys(db.precios)) text += `✦ ${p.toUpperCase()} · ${(db.stock[p] || []).length} unidades\n`;
+                    text += '\n╚══════════════════╝';
                     await sock.sendMessage(from, { text }, { quoted: m });
                 } else if (command === 'pago') {
                     await sock.sendMessage(from, { text: `${db.pago || 'Sin datos bancarios.'}\n\nPAGOS DE TRANSFERENCIAS` }, { quoted: m });
@@ -1161,28 +1223,34 @@ async function startBot() {
                         return sock.sendMessage(from, { text: '❌ Agotado.' }, { quoted: m });
                     }
 
+                    const config = db.configProductos[producto] || {};
+                    const meses = [1, 3, 6, 9, 12].includes(config.meses) ? config.meses : 1;
+                    const dias = Number.isInteger(config.dias) ? config.dias : 3;
+                    const fecha = new Date();
+                    const vence = sumarMeses(fecha, meses);
+                    const aviso = new Date(vence.getTime() - dias * 86400000);
                     const cuentaEntregada = db.stock[producto].shift();
-                    const msgPrivadoCompra =
-                        `🎉 *¡COMPRA EXITOSA!*\n\n` +
-                        `📦 *Producto:* ${producto.toUpperCase()}\n` +
-                        `💵 *Monto:* $${precio} MXN\n` +
-                        `🔑 *Datos / Cuenta:* ${cuentaEntregada}`;
-
+                    const idVenta = require('crypto').randomUUID();
+                    const venta = { idVenta, comprador: sender, producto, precio, fecha: fecha.toISOString(), venceEn: vence.toISOString(), avisoEn: aviso.toISOString(), avisoEnviado: false };
+                    db.saldos[sender] -= precio;
+                    db.ventas.push(venta);
+                    saveDB(db);
+                    const msgPrivadoCompra = `╔══〔 🧾 COMPROBANTE 〕══╗\n\n📦 Producto: *${producto.toUpperCase()}*\n💵 Monto: $${precio} MXN\n📅 Compra: ${fechaTienda(fecha)}\n🔄 Renovación: ${fechaTienda(vence)}\n⏰ Aviso: ${dias} día(s) antes\n\n🔑 Datos: ${cuentaEntregada}\n\n👑 Gracias por tu compra.\n╚══════════════════╝`;
                     try {
                         await sock.sendMessage(sender, { text: msgPrivadoCompra });
                     } catch (errDm) {
-                        db.stock[producto].unshift(cuentaEntregada);
-                        console.error('❌ Error enviando compra por privado:', errDm);
-                        return sock.sendMessage(from, {
-                            text: '⚠️ No pude enviarte la cuenta por privado. Escríbeme primero al DM e intenta *.comprar* de nuevo.',
-                            mentions: [sender]
-                        }, { quoted: m });
+                        const actual = loadDB();
+                        const i = actual.ventas.findIndex(v => v.idVenta === idVenta);
+                        if (i >= 0) {
+                            actual.ventas.splice(i, 1);
+                            actual.saldos[sender] = (actual.saldos[sender] || 0) + precio;
+                            if (!actual.stock[producto]) actual.stock[producto] = [];
+                            actual.stock[producto].unshift(cuentaEntregada);
+                            saveDB(actual);
+                        }
+                        console.error('Error enviando compra:', errDm.message);
+                        return sock.sendMessage(from, { text: '⚠️ No pude enviar el comprobante por privado. Escríbeme al DM e intenta de nuevo.', mentions: [sender] }, { quoted: m });
                     }
-
-                    db.saldos[sender] -= precio;
-                    db.ventas.push({ comprador: sender, producto, precio, fecha: new Date().toISOString() });
-                    saveDB(db);
-
                     if (isGroup) {
                         await sock.sendMessage(from, {
                             text: `✅ @${sender.split('@')[0]}, tu compra de *${producto.toUpperCase()}* se envió por privado.`,
@@ -1205,6 +1273,29 @@ async function startBot() {
                     db.saldos[mentioned] = Math.max((db.saldos[mentioned] || 0) - monto, 0);
                     saveDB(db);
                     await sock.sendMessage(from, { text: '✅ Saldo descontado.', mentions: [mentioned] }, { quoted: m });
+                } else if (['delproducto', 'renombrar', 'setduracion', 'setaviso'].includes(command)) {
+                    if (!(await isAdmin())) return;
+                    const p = args[0]?.toLowerCase();
+                    const responder = text => sock.sendMessage(from, { text }, { quoted: m });
+                    if (!p || !(p in db.precios)) return responder('❌ Producto no encontrado.');
+                    if (command === 'delproducto') {
+                        delete db.precios[p]; delete db.stock[p]; delete db.configProductos[p];
+                        saveDB(db); return responder('✅ Producto, precio y stock eliminados. Historial conservado.');
+                    }
+                    if (command === 'renombrar') {
+                        const nuevo = args[1]?.toLowerCase();
+                        if (!nuevo || !/^[a-z0-9_-]+$/.test(nuevo)) return responder('Uso: .renombrar hbo max');
+                        if (nuevo in db.precios || nuevo in db.stock) return responder('❌ Ese nombre ya existe.');
+                        db.precios[nuevo] = db.precios[p]; db.stock[nuevo] = db.stock[p] || [];
+                        if (db.configProductos[p]) db.configProductos[nuevo] = db.configProductos[p];
+                        delete db.precios[p]; delete db.stock[p]; delete db.configProductos[p];
+                        saveDB(db); return responder(`✅ ${p} → ${nuevo}. Precio y stock conservados.`);
+                    }
+                    const n = Number(args[1]);
+                    if (command === 'setduracion' && ![1, 3, 6, 9, 12].includes(n)) return responder('Uso: .setduracion hbo 3 (1, 3, 6, 9 o 12 meses)');
+                    if (command === 'setaviso' && (!Number.isInteger(n) || n < 0 || n > 365)) return responder('Uso: .setaviso hbo 3 (días antes, 0 a 365)');
+                    db.configProductos[p] = { ...(db.configProductos[p] || {}), [command === 'setduracion' ? 'meses' : 'dias']: n };
+                    saveDB(db); return responder('✅ Configuración guardada para próximas compras.');
                 } else if (command === 'addstock') {
                     if (!(await isAdmin())) return;
                     const producto = args[0]?.toLowerCase();
